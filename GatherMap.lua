@@ -1524,7 +1524,7 @@ local pendingGather = nil
 
 local function OnSpellCastStart(unit)
     if unit ~= "player" then return end
-    if not (UnitExists("target") and UnitMaxHealth("target") == 0) then return end
+    if not (UnitExists("target") and UnitMaxHealth and UnitMaxHealth("target") == 0) then return end
 
     local mapID = C_Map.GetBestMapForUnit("player")
     if not mapID then return end
