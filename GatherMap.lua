@@ -5,12 +5,6 @@
 GatherMapDB = GatherMapDB or { nodes = {} }
 local GatherMap = {}  -- used as the HereBeDragons-Pins ref handle
 
-local NODE_COLORS = {
-    Herb   = { 0.2, 0.9, 0.2 },
-    Ore    = { 0.8, 0.8, 0.9 },
-    Lumber = { 0.8, 0.55, 0.2 },
-}
-
 local NODE_TEXTURES = {
     Ore    = "Interface\\Icons\\Trade_Mining",
     Herb   = "Interface\\Icons\\Trade_Herbalism",
@@ -43,7 +37,8 @@ local IGNORED_ITEMS = {
 local HBD     = LibStub("HereBeDragons-2.0")
 local HBDPins = LibStub("HereBeDragons-Pins-2.0")
 
-local displayedIcons = {}
+local displayedIcons  = {}
+local worldMapPinPool = {}  -- pin pool (recycled between refreshes)
 
 local minimapIcons       = {}  -- icon pool (recycled between refreshes)
 local activeMinimapIcons = {}  -- icons currently registered with HBDPins
@@ -105,6 +100,41 @@ local function BuildNodeColorTable(mapID)
     return colors
 end
 
+local function ShowNodeTooltip(self, node)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine(node.name, 1, 1, 1)
+    local pinStats = node.id and GatherMapDB.nodeStats and GatherMapDB.nodeStats[node.id]
+    if pinStats and next(pinStats) then
+        local totalVisits, totalItems = 0, 0
+        local charLines = {}
+        for charKey, ns in pairs(pinStats) do
+            local v  = ns.visits or 0
+            local it = ns.items  or 0
+            if v > 0 then
+                totalVisits = totalVisits + v
+                totalItems  = totalItems  + it
+                table.insert(charLines, { char = charKey, visits = v, items = it })
+            end
+        end
+        if totalVisits > 0 then
+            table.sort(charLines, function(a, b) return a.visits > b.visits end)
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("This node:", 1, 0.82, 0)
+            for _, cl in ipairs(charLines) do
+                GameTooltip:AddDoubleLine("  " .. cl.char,
+                    cl.visits .. "x  /  " .. cl.items .. " items",
+                    0.8, 0.8, 0.8, 1, 1, 1)
+            end
+            if #charLines > 1 then
+                GameTooltip:AddDoubleLine("  Total",
+                    totalVisits .. "x  /  " .. totalItems .. " items",
+                    1, 0.82, 0, 1, 1, 1)
+            end
+        end
+    end
+    GameTooltip:Show()
+end
+
 local function GetMinimapIcon(size)
     local icon = table.remove(minimapIcons)
     if not icon then
@@ -124,38 +154,7 @@ local function GetMinimapIcon(size)
         icon:SetScript("OnEnter", function(self)
             local node = self.nodeRef
             if not node then return end
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:AddLine(node.name, 1, 1, 1)
-            local pinStats = node.id and GatherMapDB.nodeStats and GatherMapDB.nodeStats[node.id]
-            if pinStats and next(pinStats) then
-                local totalVisits, totalItems = 0, 0
-                local charLines = {}
-                for charKey, ns in pairs(pinStats) do
-                    local v  = ns.visits or 0
-                    local it = ns.items  or 0
-                    if v > 0 then
-                        totalVisits = totalVisits + v
-                        totalItems  = totalItems  + it
-                        table.insert(charLines, { char = charKey, visits = v, items = it })
-                    end
-                end
-                if totalVisits > 0 then
-                    table.sort(charLines, function(a, b) return a.visits > b.visits end)
-                    GameTooltip:AddLine(" ")
-                    GameTooltip:AddLine("This node:", 1, 0.82, 0)
-                    for _, cl in ipairs(charLines) do
-                        GameTooltip:AddDoubleLine("  " .. cl.char,
-                            cl.visits .. "x  /  " .. cl.items .. " items",
-                            0.8, 0.8, 0.8, 1, 1, 1)
-                    end
-                    if #charLines > 1 then
-                        GameTooltip:AddDoubleLine("  Total",
-                            totalVisits .. "x  /  " .. totalItems .. " items",
-                            1, 0.82, 0, 1, 1, 1)
-                    end
-                end
-            end
-            GameTooltip:Show()
+            ShowNodeTooltip(self, node)
         end)
         icon:SetScript("OnLeave", function()
             GameTooltip:Hide()
@@ -231,79 +230,52 @@ end
 local sessionStats     = {}
 local sessionStartTime = date("%m/%d/%Y %H:%M")
 
+local function GetWorldMapPin(size)
+    local icon = table.remove(worldMapPinPool)
+    if not icon then
+        icon = CreateFrame("Frame", nil, UIParent)
+        icon:EnableMouse(true)
+
+        local border = icon:CreateTexture(nil, "BACKGROUND")
+        border:SetColorTexture(1, 0.82, 0, 1)
+        border:SetAllPoints()
+
+        icon.tex = icon:CreateTexture(nil, "ARTWORK")
+        icon.tex:SetPoint("TOPLEFT",     icon, "TOPLEFT",     2, -2)
+        icon.tex:SetPoint("BOTTOMRIGHT", icon, "BOTTOMRIGHT", -2, 2)
+
+        icon:SetScript("OnEnter", function(self)
+            local node = self.nodeRef
+            if not node then return end
+            ShowNodeTooltip(self, node)
+        end)
+        icon:SetScript("OnLeave", function()
+            GameTooltip:Hide()
+        end)
+        icon.tex:SetAlpha(0.9)
+    end
+    icon:SetSize(size, size)
+    return icon
+end
+
 local function ClearPins()
     HBDPins:RemoveAllWorldMapIcons(GatherMap)
     for _, icon in ipairs(displayedIcons) do
         icon:Hide()
         icon:SetParent(UIParent)
+        table.insert(worldMapPinPool, icon)
     end
     wipe(displayedIcons)
 end
 
 local function CreatePin(node, mapID)
     local size = GatherMapCharDB.iconSize or 17
-    local icon = CreateFrame("Frame", nil, UIParent)
-    icon:SetSize(size, size)
-    icon:EnableMouse(true)
-
-    local border = icon:CreateTexture(nil, "BACKGROUND")
-    border:SetColorTexture(1, 0.82, 0, 1)
-    border:SetAllPoints()
-
-    local tex = icon:CreateTexture(nil, "ARTWORK")
-    tex:SetPoint("TOPLEFT",     icon, "TOPLEFT",     2, -2)
-    tex:SetPoint("BOTTOMRIGHT", icon, "BOTTOMRIGHT", -2, 2)
-
-    local texture = node.icon or NODE_TEXTURES[node.type]
-    if texture then
-        tex:SetTexture(texture)
-        tex:SetAlpha(0.9)
-    else
-        local c = NODE_COLORS[node.type] or { 1, 1, 1 }
-        tex:SetColorTexture(c[1], c[2], c[3], 0.9)
-    end
-
-    icon:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine(node.name, 1, 1, 1)
-        local pinStats = node.id and GatherMapDB.nodeStats and GatherMapDB.nodeStats[node.id]
-        if pinStats and next(pinStats) then
-            local totalVisits, totalItems = 0, 0
-            local charLines = {}
-            for charKey, ns in pairs(pinStats) do
-                local v  = ns.visits or 0
-                local it = ns.items  or 0
-                if v > 0 then
-                    totalVisits = totalVisits + v
-                    totalItems  = totalItems  + it
-                    table.insert(charLines, { char = charKey, visits = v, items = it })
-                end
-            end
-            if totalVisits > 0 then
-                table.sort(charLines, function(a, b) return a.visits > b.visits end)
-                GameTooltip:AddLine(" ")
-                GameTooltip:AddLine("This node:", 1, 0.82, 0)
-                for _, cl in ipairs(charLines) do
-                    GameTooltip:AddDoubleLine("  " .. cl.char,
-                        cl.visits .. "x  /  " .. cl.items .. " items",
-                        0.8, 0.8, 0.8, 1, 1, 1)
-                end
-                if #charLines > 1 then
-                    GameTooltip:AddDoubleLine("  Total",
-                        totalVisits .. "x  /  " .. totalItems .. " items",
-                        1, 0.82, 0, 1, 1, 1)
-                end
-            end
-        end
-        GameTooltip:Show()
-    end)
-    icon:SetScript("OnLeave", function()
-        GameTooltip:Hide()
-    end)
-
+    local icon = GetWorldMapPin(size)
     -- Hand off to HereBeDragons-Pins — it places the icon at the correct
     -- map position using MapCanvasDataProviderMixin, which keeps the icon
     -- at a fixed screen size regardless of zoom level.
+    icon.tex:SetTexture(node.icon or NODE_TEXTURES[node.type])
+    icon.nodeRef = node
     HBDPins:AddWorldMapIconMap(GatherMap, icon, mapID, node.x, node.y, HBD_PINS_WORLDMAP_SHOW_PARENT)
     table.insert(displayedIcons, icon)
 end
@@ -601,7 +573,8 @@ local function CreateStatsPanel()
     sessionTime:Hide()
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, panel, "UIPanelScrollFrameTemplate")
-    scrollFrame:SetPoint("BOTTOMRIGHT", -30, 58)  -- bottom anchor is always the same
+
+    local sessionMode = false
 
     local function ApplyScrollFramePosition()
         scrollFrame:ClearAllPoints()
@@ -653,9 +626,6 @@ local function CreateStatsPanel()
     -- Minimum content widths: right edge of last column + small margin
     local MIN_W_ALL     = COL_ITEMS + 44   -- 262 — no Bags column
     local MIN_W_SESSION = COL_BAGS  + 44   -- 302 — includes Bags column
-
-    -- Declared here so UpdateHScroll (below) can close over it correctly.
-    local sessionMode = false
 
     local function UpdateHScroll()
         local minW   = sessionMode and MIN_W_SESSION or MIN_W_ALL
@@ -736,12 +706,14 @@ local function CreateStatsPanel()
                 local typeOk = (filterType == nil) or (nameTypeMap[nodeName] == filterType)
                 local nameOk = (filterName == nil) or (nodeName == filterName)
                 if typeOk and nameOk then
-                    for zoneName, zoneVisits in pairs(entry.zones) do
+                    for zoneName, zoneData in pairs(entry.zones) do
+                        local zoneVisits = type(zoneData) == "table" and zoneData.visits or (zoneData or 0)
+                        local zoneItems  = type(zoneData) == "table" and zoneData.items  or 0
                         zoneMap[zoneName] = zoneMap[zoneName] or {}
                         table.insert(zoneMap[zoneName], {
                             name    = nodeName,
                             visits  = zoneVisits,
-                            items   = entry.items or entry.total or 0,
+                            items   = zoneItems,
                             itemIDs = entry.itemIDs,
                         })
                     end
@@ -1426,6 +1398,17 @@ end
 
 local DEDUP_THRESHOLD = 0.002  -- ~0.2% of map width; nodes respawn at exact positions
 
+-- Increments visit/item counts for a zone entry, migrating old numeric format if needed.
+local function BumpZone(zones, zoneName, count)
+    local zd = zones[zoneName]
+    if type(zd) ~= "table" then
+        zd = { visits = type(zd) == "number" and zd or 0, items = 0 }
+    end
+    zd.visits = zd.visits + 1
+    zd.items  = zd.items  + count
+    zones[zoneName] = zd
+end
+
 local function SaveNode(mapID, x, y, nodeType, nodeName, nodeIcon, itemCount, itemIDs)
     local name    = nodeName or (nodeType .. " Node")
     local charKey = UnitName("player") .. "-" .. GetRealmName()
@@ -1510,7 +1493,7 @@ local function SaveNode(mapID, x, y, nodeType, nodeName, nodeIcon, itemCount, it
     entry.visits = (entry.visits or entry.total or 0) + 1
     entry.items  = (entry.items or entry.total or 0) + (itemCount or 1)
     entry.total  = nil
-    entry.zones[zoneName] = (entry.zones[zoneName] or 0) + 1
+    BumpZone(entry.zones, zoneName, itemCount or 1)
 
     -- Session stats (resets each login, same structure as GatherMapDB.stats)
     sessionStats[charKey] = sessionStats[charKey] or {}
@@ -1521,7 +1504,7 @@ local function SaveNode(mapID, x, y, nodeType, nodeName, nodeIcon, itemCount, it
     end
     sessEntry.visits = sessEntry.visits + 1
     sessEntry.items  = sessEntry.items  + (itemCount or 1)
-    sessEntry.zones[zoneName] = (sessEntry.zones[zoneName] or 0) + 1
+    BumpZone(sessEntry.zones, zoneName, itemCount or 1)
     if itemIDs then
         for id in pairs(itemIDs) do sessEntry.itemIDs[id] = true end
     end
