@@ -1,0 +1,17 @@
+## Interface: 120001
+## Title: GatherMap
+## Notes: Semi-transparent gathering node overlay on the world map
+## Version: 1.0
+## SavedVariables: GatherMapDB
+## SavedVariablesPerCharacter: GatherMapCharDB
+
+Libs\LibStub.lua
+Libs\CallbackHandler-1.0.lua
+Libs\LibDataBroker-1.1.lua
+Libs\LibDBIcon-1.0.lua
+Libs\Krowi_WorldMapButtons-1.4.lua
+Libs\HereBeDragons-2.0.lua
+Libs\HereBeDragons-Pins-2.0.lua
+
+GatherMap.xml
+GatherMap.lua

@@ -1,0 +1,1851 @@
+-- ============================================================
+-- GatherMap - Gathering node overlay for the World Map
+-- ============================================================
+
+GatherMapDB = GatherMapDB or { nodes = {} }
+local GatherMap = {}  -- used as the HereBeDragons-Pins ref handle
+
+local NODE_COLORS = {
+    Herb   = { 0.2, 0.9, 0.2 },
+    Ore    = { 0.8, 0.8, 0.9 },
+    Lumber = { 0.8, 0.55, 0.2 },
+}
+
+local NODE_TEXTURES = {
+    Ore    = "Interface\\Icons\\Trade_Mining",
+    Herb   = "Interface\\Icons\\Trade_Herbalism",
+    Lumber = "Interface\\Icons\\Trade_Logging",
+}
+
+local ORE_SUBCLASSES    = { "metal", "ore", "stone" }
+local HERB_SUBCLASSES   = { "herb" }
+local LUMBER_SUBCLASSES = { "wood", "lumber", "log" }
+
+-- Name-based fallback keywords used when subclass is "Junk" or "Other"
+local HERB_NAMES   = { "dust", "petal", "spore", "pod", "seed", "leaf", "blossom" }
+local ORE_NAMES    = { "nugget", "fragment", "chunk", "slag" }
+
+-- Game object (node) name keywords for type detection at cast time.
+-- Mining nodes always contain one of these words ("Copper Vein", "Iron Deposit", etc.).
+-- Lumber nodes follow a similar pattern. Herb nodes are just named after the plant.
+local ORE_NODE_KEYWORDS    = { "vein", "deposit", "seam", "lode" }
+local LUMBER_NODE_KEYWORDS = { "timber", "lumber", "log", "sapling" }
+
+-- Items that appear as secondary drops across many nodes and should never
+-- be used to identify or name a node.
+local IGNORED_ITEMS = {
+    ["Yseralline Seed"] = true,
+}
+
+-- ============================================================
+-- Map Display
+-- ============================================================
+local HBD     = LibStub("HereBeDragons-2.0")
+local HBDPins = LibStub("HereBeDragons-Pins-2.0")
+
+local displayedIcons = {}
+
+local minimapIcons       = {}  -- icon pool (recycled between refreshes)
+local activeMinimapIcons = {}  -- icons currently registered with HBDPins
+
+local RING_SEGMENTS = 16
+local TWO_PI = math.pi * 2
+
+-- Hue ranges per node type.  Each type occupies a distinct part of the
+-- color wheel so ore/herb/lumber are instantly recognisable by family.
+local TYPE_HUE_RANGES = {
+    Ore    = { 200, 280 },  -- blues / purples
+    Herb   = {  60, 150 },  -- greens / yellows
+    Lumber = {  10,  50 },  -- oranges
+}
+
+local function HSVtoRGB(h, s, v)
+    local c = v * s
+    local x = c * (1 - math.abs((h / 60) % 2 - 1))
+    local m = v - c
+    local r, g, b
+    if     h < 60  then r, g, b = c, x, 0
+    elseif h < 120 then r, g, b = x, c, 0
+    elseif h < 180 then r, g, b = 0, c, x
+    elseif h < 240 then r, g, b = 0, x, c
+    elseif h < 300 then r, g, b = x, 0, c
+    else                r, g, b = c, 0, x
+    end
+    return r + m, g + m, b + m
+end
+
+-- Build a name→{r,g,b} table for all nodes on a map.
+-- Each type's names are sorted alphabetically then spread evenly across
+-- that type's hue range, guaranteeing distinct colors within each type.
+local function BuildNodeColorTable(mapID)
+    local nodes = GatherMapDB.nodes[mapID]
+    if not nodes then return {} end
+
+    local namesByType = {}
+    local seen = {}
+    for _, node in ipairs(nodes) do
+        if TYPE_HUE_RANGES[node.type] and not seen[node.name] then
+            seen[node.name] = true
+            namesByType[node.type] = namesByType[node.type] or {}
+            table.insert(namesByType[node.type], node.name)
+        end
+    end
+
+    local colors = {}
+    for nodeType, names in pairs(namesByType) do
+        table.sort(names)
+        local hMin, hMax = TYPE_HUE_RANGES[nodeType][1], TYPE_HUE_RANGES[nodeType][2]
+        local count = #names
+        for i, name in ipairs(names) do
+            local t = count == 1 and 0.5 or (i - 1) / (count - 1)
+            local r, g, b = HSVtoRGB(hMin + t * (hMax - hMin), 0.85, 0.95)
+            colors[name] = { r, g, b }
+        end
+    end
+    return colors
+end
+
+local function GetMinimapIcon(size)
+    local icon = table.remove(minimapIcons)
+    if not icon then
+        icon = CreateFrame("Button", nil, UIParent)
+        icon:EnableMouse(true)
+        -- Invisible hit-rect texture so mouse events fire on the button area
+        icon:SetNormalTexture("Interface\\Buttons\\WHITE8x8")
+        icon:GetNormalTexture():SetAlpha(0)
+        -- Pre-create ring line segments
+        icon.lines = {}
+        for i = 1, RING_SEGMENTS do
+            local line = icon:CreateLine(nil, "OVERLAY")
+            line:SetTexture("Interface\\Buttons\\WHITE8x8")
+            line:SetThickness(1.5)
+            icon.lines[i] = line
+        end
+        icon:SetScript("OnEnter", function(self)
+            local node = self.nodeRef
+            if not node then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(node.name, 1, 1, 1)
+            local pinStats = node.id and GatherMapDB.nodeStats and GatherMapDB.nodeStats[node.id]
+            if pinStats and next(pinStats) then
+                local totalVisits, totalItems = 0, 0
+                local charLines = {}
+                for charKey, ns in pairs(pinStats) do
+                    local v  = ns.visits or 0
+                    local it = ns.items  or 0
+                    if v > 0 then
+                        totalVisits = totalVisits + v
+                        totalItems  = totalItems  + it
+                        table.insert(charLines, { char = charKey, visits = v, items = it })
+                    end
+                end
+                if totalVisits > 0 then
+                    table.sort(charLines, function(a, b) return a.visits > b.visits end)
+                    GameTooltip:AddLine(" ")
+                    GameTooltip:AddLine("This node:", 1, 0.82, 0)
+                    for _, cl in ipairs(charLines) do
+                        GameTooltip:AddDoubleLine("  " .. cl.char,
+                            cl.visits .. "x  /  " .. cl.items .. " items",
+                            0.8, 0.8, 0.8, 1, 1, 1)
+                    end
+                    if #charLines > 1 then
+                        GameTooltip:AddDoubleLine("  Total",
+                            totalVisits .. "x  /  " .. totalItems .. " items",
+                            1, 0.82, 0, 1, 1, 1)
+                    end
+                end
+            end
+            GameTooltip:Show()
+        end)
+        icon:SetScript("OnLeave", function()
+            GameTooltip:Hide()
+        end)
+    end
+    icon:SetSize(size, size)
+    -- Update line positions for current size
+    local radius = (size - 2) / 2
+    for i, line in ipairs(icon.lines) do
+        local a1 = (i - 1) * (TWO_PI / RING_SEGMENTS)
+        local a2 =  i      * (TWO_PI / RING_SEGMENTS)
+        line:SetStartPoint("CENTER", math.cos(a1) * radius, math.sin(a1) * radius)
+        line:SetEndPoint(  "CENTER", math.cos(a2) * radius, math.sin(a2) * radius)
+    end
+    return icon
+end
+
+local RefreshMinimapPins = function()
+    HBDPins:RemoveAllMinimapIcons(GatherMap)
+    for _, icon in ipairs(activeMinimapIcons) do
+        icon:Hide()
+        icon:SetParent(UIParent)
+        table.insert(minimapIcons, icon)
+    end
+    wipe(activeMinimapIcons)
+
+    if not GatherMapCharDB.enabled then
+        if GatherMapDB.debug then print("|cff00ff00GatherMap debug|r minimap: disabled, skipping") end
+        return
+    end
+    local mapID = C_Map.GetBestMapForUnit("player")
+    if not mapID then
+        if GatherMapDB.debug then print("|cff00ff00GatherMap debug|r minimap: no mapID") end
+        return
+    end
+    local nodes = GatherMapDB.nodes[mapID]
+    if GatherMapDB.debug then
+        local allMapIDs = {}
+        for k in pairs(GatherMapDB.nodes) do table.insert(allMapIDs, k) end
+        print(string.format("|cff00ff00GatherMap debug|r minimap: mapID=%d, nodeCount=%s, storedMapIDs=%s",
+            mapID,
+            nodes and tostring(#nodes) or "nil",
+            table.concat(allMapIDs, ",")))
+    end
+    if not nodes then return end
+
+    local nodeColors = BuildNodeColorTable(mapID)
+    local size = GatherMapCharDB.minimapIconSize or 12
+    local pinCount = 0
+    for _, node in ipairs(nodes) do
+        local typeEnabled = (node.type == "Ore"    and GatherMapCharDB.showOre    ~= false)
+                         or (node.type == "Herb"   and GatherMapCharDB.showHerb   ~= false)
+                         or (node.type == "Lumber" and GatherMapCharDB.showLumber ~= false)
+        local nameEnabled = not (GatherMapCharDB.hiddenNodes and GatherMapCharDB.hiddenNodes[node.name])
+        if typeEnabled and nameEnabled then
+            local icon = GetMinimapIcon(size)
+            local col = nodeColors[node.name] or { 1, 1, 1 }
+            for _, line in ipairs(icon.lines) do
+                line:SetVertexColor(col[1], col[2], col[3], 0.9)
+            end
+            icon.nodeRef = node
+            HBDPins:AddMinimapIconMap(GatherMap, icon, mapID, node.x, node.y, false, false)
+            table.insert(activeMinimapIcons, icon)
+            pinCount = pinCount + 1
+        end
+    end
+    if GatherMapDB.debug then
+        print(string.format("|cff00ff00GatherMap debug|r minimap: registered %d pin(s)", pinCount))
+    end
+end
+
+-- Gathered this login session only — never written to disk, resets on reload/relog.
+local sessionStats     = {}
+local sessionStartTime = date("%m/%d/%Y %H:%M")
+
+local function ClearPins()
+    HBDPins:RemoveAllWorldMapIcons(GatherMap)
+    for _, icon in ipairs(displayedIcons) do
+        icon:Hide()
+        icon:SetParent(UIParent)
+    end
+    wipe(displayedIcons)
+end
+
+local function CreatePin(node, mapID)
+    local size = GatherMapCharDB.iconSize or 17
+    local icon = CreateFrame("Frame", nil, UIParent)
+    icon:SetSize(size, size)
+    icon:EnableMouse(true)
+
+    local border = icon:CreateTexture(nil, "BACKGROUND")
+    border:SetColorTexture(1, 0.82, 0, 1)
+    border:SetAllPoints()
+
+    local tex = icon:CreateTexture(nil, "ARTWORK")
+    tex:SetPoint("TOPLEFT",     icon, "TOPLEFT",     2, -2)
+    tex:SetPoint("BOTTOMRIGHT", icon, "BOTTOMRIGHT", -2, 2)
+
+    local texture = node.icon or NODE_TEXTURES[node.type]
+    if texture then
+        tex:SetTexture(texture)
+        tex:SetAlpha(0.9)
+    else
+        local c = NODE_COLORS[node.type] or { 1, 1, 1 }
+        tex:SetColorTexture(c[1], c[2], c[3], 0.9)
+    end
+
+    icon:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(node.name, 1, 1, 1)
+        local pinStats = node.id and GatherMapDB.nodeStats and GatherMapDB.nodeStats[node.id]
+        if pinStats and next(pinStats) then
+            local totalVisits, totalItems = 0, 0
+            local charLines = {}
+            for charKey, ns in pairs(pinStats) do
+                local v  = ns.visits or 0
+                local it = ns.items  or 0
+                if v > 0 then
+                    totalVisits = totalVisits + v
+                    totalItems  = totalItems  + it
+                    table.insert(charLines, { char = charKey, visits = v, items = it })
+                end
+            end
+            if totalVisits > 0 then
+                table.sort(charLines, function(a, b) return a.visits > b.visits end)
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine("This node:", 1, 0.82, 0)
+                for _, cl in ipairs(charLines) do
+                    GameTooltip:AddDoubleLine("  " .. cl.char,
+                        cl.visits .. "x  /  " .. cl.items .. " items",
+                        0.8, 0.8, 0.8, 1, 1, 1)
+                end
+                if #charLines > 1 then
+                    GameTooltip:AddDoubleLine("  Total",
+                        totalVisits .. "x  /  " .. totalItems .. " items",
+                        1, 0.82, 0, 1, 1, 1)
+                end
+            end
+        end
+        GameTooltip:Show()
+    end)
+    icon:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+
+    -- Hand off to HereBeDragons-Pins — it places the icon at the correct
+    -- map position using MapCanvasDataProviderMixin, which keeps the icon
+    -- at a fixed screen size regardless of zoom level.
+    HBDPins:AddWorldMapIconMap(GatherMap, icon, mapID, node.x, node.y, HBD_PINS_WORLDMAP_SHOW_PARENT)
+    table.insert(displayedIcons, icon)
+end
+
+local function RefreshPins()
+    ClearPins()
+    if not WorldMapFrame:IsShown() then return end
+    if not GatherMapCharDB.enabled then return end
+
+    local mapID = WorldMapFrame:GetMapID()
+    local nodes = GatherMapDB.nodes[mapID]
+    if not nodes then return end
+
+    for _, node in ipairs(nodes) do
+        local typeEnabled = (node.type == "Ore"    and GatherMapCharDB.showOre    ~= false)
+                         or (node.type == "Herb"   and GatherMapCharDB.showHerb   ~= false)
+                         or (node.type == "Lumber" and GatherMapCharDB.showLumber ~= false)
+        local nameEnabled = not (GatherMapCharDB.hiddenNodes and GatherMapCharDB.hiddenNodes[node.name])
+        if typeEnabled and nameEnabled then
+            CreatePin(node, mapID)
+        end
+    end
+end
+
+-- ============================================================
+-- Shared helper: ? button in a title bar that toggles a help popup
+-- ============================================================
+local function CreateHelpButton(titleBar, panel, helpText)
+    local btn = CreateFrame("Button", nil, titleBar)
+    btn:SetSize(18, 18)
+
+    local bg = btn:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    bg:SetColorTexture(0.15, 0.15, 0.15, 0.9)
+
+    local lbl = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    lbl:SetAllPoints()
+    lbl:SetText("?")
+    lbl:SetTextColor(1, 0.82, 0)
+    btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+
+    local popup = CreateFrame("Frame", nil, panel, "BackdropTemplate")
+    popup:SetWidth(240)
+    popup:SetFrameStrata("TOOLTIP")
+    popup:SetPoint("TOPLEFT", titleBar, "BOTTOMLEFT", 0, -4)
+    popup:SetBackdrop({
+        bgFile   = "Interface\\Buttons\\WHITE8x8",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 32, edgeSize = 16,
+        insets = { left = 8, right = 8, top = 8, bottom = 8 },
+    })
+    popup:SetBackdropColor(0.08, 0.08, 0.08, 1)
+    popup:Hide()
+
+    local helpStr = popup:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    helpStr:SetPoint("TOPLEFT", 10, -10)
+    helpStr:SetWidth(220)
+    helpStr:SetJustifyH("LEFT")
+    helpStr:SetJustifyV("TOP")
+    helpStr:SetWordWrap(true)
+    helpStr:SetText(helpText)
+
+    -- Size the popup to fit the text once it has been laid out
+    popup:SetScript("OnShow", function()
+        popup:SetHeight(helpStr:GetStringHeight() + 24)
+    end)
+
+    btn:SetScript("OnClick", function()
+        popup:SetShown(not popup:IsShown())
+    end)
+
+    -- Close the popup when the player clicks anywhere on the parent window
+    local function closePopup() popup:Hide() end
+    panel:HookScript("OnMouseDown", closePopup)
+    titleBar:HookScript("OnMouseDown", closePopup)
+
+    return btn
+end
+
+-- Counts all bag items whose name matches itemName, across every quality tier.
+local function CountBagsByName(itemName)
+    if not itemName then return 0 end
+    local total = 0
+    for bag = 0, NUM_BAG_SLOTS do
+        for slot = 1, C_Container.GetContainerNumSlots(bag) do
+            local info = C_Container.GetContainerItemInfo(bag, slot)
+            if info and info.itemID then
+                local name = GetItemInfo(info.itemID)
+                if name == itemName then
+                    total = total + (info.stackCount or 1)
+                end
+            end
+        end
+    end
+    return total
+end
+
+-- ============================================================
+-- Stats Panel
+-- ============================================================
+local function CreateStatsPanel()
+    local panel = CreateFrame("Frame", "GatherMap_StatsPanel", UIParent, "BackdropTemplate")
+    panel:SetSize(360, 480)
+    panel:SetPoint("CENTER")
+    panel:SetFrameStrata("DIALOG")
+    panel:SetMovable(true)
+    panel:EnableMouse(true)
+    panel:SetBackdrop({
+        bgFile   = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 32, edgeSize = 32,
+        insets = { left = 11, right = 12, top = 12, bottom = 11 },
+    })
+    panel:Hide()
+
+    -- Title bar — drag handle and home for title text + buttons
+    local titleBar = CreateFrame("Frame", nil, panel)
+    titleBar:SetHeight(28)
+    titleBar:SetPoint("TOPLEFT", 8, -8)
+    titleBar:SetPoint("TOPRIGHT", -8, -8)
+    local titleBarBg = titleBar:CreateTexture(nil, "BACKGROUND")
+    titleBarBg:SetAllPoints()
+    titleBarBg:SetColorTexture(0, 0, 0, 0.4)
+    titleBar:EnableMouse(true)
+    titleBar:RegisterForDrag("LeftButton")
+    titleBar:SetScript("OnDragStart", function() panel:StartMoving() end)
+    titleBar:SetScript("OnDragStop", function() panel:StopMovingOrSizing() end)
+
+    local closeBtn = CreateFrame("Button", nil, titleBar, "UIPanelCloseButton")
+    closeBtn:SetPoint("RIGHT", titleBar, "RIGHT", 4, 0)
+    closeBtn:SetScript("OnClick", function() panel:Hide() end)
+
+    -- Gear button — opens the options panel
+    local gearBtn = CreateFrame("Button", nil, titleBar)
+    gearBtn:SetSize(22, 22)
+    gearBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
+
+    local gearTex = gearBtn:CreateTexture(nil, "ARTWORK")
+    gearTex:SetAllPoints()
+    gearTex:SetTexture("Interface\\Buttons\\UI-OptionsButton")
+    gearBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+    gearBtn:SetScript("OnClick", function()
+        if GatherMap_OptionsPanel then
+            GatherMap_OptionsPanel:SetShown(not GatherMap_OptionsPanel:IsShown())
+        end
+    end)
+    gearBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        GameTooltip:AddLine("GatherMap Options", 1, 1, 1)
+        GameTooltip:Show()
+    end)
+    gearBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    local statsHelpBtn = CreateHelpButton(titleBar, panel,
+        "GatherMap Stats tracks your gathering node visits by zone.\n\n" ..
+        "All Stats — shows all recorded stats across every session. Use the Type and Node dropdowns to filter by node type or specific node name.\n\n" ..
+        "Current Session — shows only stats from the current login. Resets each time you log in or reload.\n\n" ..
+        "Use the character dropdown to filter by character or view all.\n\n" ..
+        "Resize the window by dragging the bottom-right corner.")
+    statsHelpBtn:SetPoint("RIGHT", gearBtn, "LEFT", -6, 0)
+
+    local title = titleBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+    title:SetPoint("CENTER", titleBar, "CENTER", -27, 0)
+    title:SetText("GatherMap Stats")
+
+    local viewLabel = titleBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    viewLabel:SetPoint("LEFT", titleBar, "LEFT", 10, 0)
+    viewLabel:SetText("All")
+    viewLabel:SetTextColor(0.6, 0.6, 0.6)
+
+    local selectedChar = nil  -- set on show; nil means not yet initialised
+
+    -- Filter state
+    local filterType = nil   -- nil = All, "Ore" / "Herb" / "Lumber"
+    local filterName = nil   -- nil = all names for the selected type, or a specific node name
+    local nameTypeMap = {}   -- nodeName → nodeType, rebuilt each Populate
+    local Populate           -- forward reference; assigned below
+
+    -- Forward-declare so init functions can reference before frame creation
+    local filterNameDropdown
+    local filterTypeDropdown
+    local filterSubArrow
+
+    local function InitNameDropdown(self, level)
+        if not filterType then return end
+        local info = UIDropDownMenu_CreateInfo()
+
+        info.text    = "All " .. filterType
+        info.value   = nil
+        info.checked = (filterName == nil)
+        info.func    = function()
+            filterName = nil
+            UIDropDownMenu_SetText(filterNameDropdown, "All " .. filterType)
+            Populate()
+        end
+        UIDropDownMenu_AddButton(info, level)
+
+        local names = {}
+        for name, nType in pairs(nameTypeMap) do
+            if nType == filterType then table.insert(names, name) end
+        end
+        table.sort(names)
+
+        for _, name in ipairs(names) do
+            info = UIDropDownMenu_CreateInfo()
+            info.text    = name
+            info.value   = name
+            info.checked = (filterName == name)
+            info.func    = function()
+                filterName = name
+                UIDropDownMenu_SetText(filterNameDropdown, name)
+                Populate()
+            end
+            UIDropDownMenu_AddButton(info, level)
+        end
+    end
+
+    local function InitTypeDropdown(self, level)
+        local info = UIDropDownMenu_CreateInfo()
+
+        info.text    = "All Types"
+        info.value   = nil
+        info.checked = (filterType == nil)
+        info.func    = function()
+            filterType = nil
+            filterName = nil
+            UIDropDownMenu_SetText(filterTypeDropdown, "All Types")
+            filterSubArrow:Hide()
+            filterNameDropdown:Hide()
+            Populate()
+        end
+        UIDropDownMenu_AddButton(info, level)
+
+        for _, t in ipairs({ "Ore", "Herb", "Lumber" }) do
+            info = UIDropDownMenu_CreateInfo()
+            info.text    = t
+            info.value   = t
+            info.checked = (filterType == t)
+            info.func    = function()
+                filterType = t
+                filterName = nil
+                UIDropDownMenu_SetText(filterTypeDropdown, t)
+                UIDropDownMenu_SetText(filterNameDropdown, "All " .. t)
+                UIDropDownMenu_Initialize(filterNameDropdown, InitNameDropdown)
+                filterSubArrow:Show()
+                filterNameDropdown:Show()
+                Populate()
+            end
+            UIDropDownMenu_AddButton(info, level)
+        end
+    end
+
+    local allStatsLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    allStatsLabel:SetPoint("TOP", panel, "TOP", 0, -44)
+    allStatsLabel:SetText("All Stats")
+    allStatsLabel:SetTextColor(1, 1, 1)
+
+    filterTypeDropdown = CreateFrame("Frame", "GatherMap_StatsTypeDropdown", panel, "UIDropDownMenuTemplate")
+    filterTypeDropdown:SetPoint("TOPLEFT", 0, -64)
+    UIDropDownMenu_SetWidth(filterTypeDropdown, panel:GetWidth() - 64)
+    UIDropDownMenu_Initialize(filterTypeDropdown, InitTypeDropdown)
+    UIDropDownMenu_SetText(filterTypeDropdown, "All Types")
+
+    -- Hierarchical connector shown when the name dropdown is visible
+    filterSubArrow = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    filterSubArrow:SetPoint("TOPLEFT", 12, -96)
+    filterSubArrow:SetText("|cff666666└|r")
+    filterSubArrow:Hide()
+
+    filterNameDropdown = CreateFrame("Frame", "GatherMap_StatsNameDropdown", panel, "UIDropDownMenuTemplate")
+    filterNameDropdown:SetPoint("TOPLEFT", 20, -90)
+    UIDropDownMenu_SetWidth(filterNameDropdown, panel:GetWidth() - 84)
+    UIDropDownMenu_Initialize(filterNameDropdown, InitNameDropdown)
+    filterNameDropdown:Hide()
+
+    local charDropdown = CreateFrame("Frame", "GatherMap_StatsCharDropdown", panel, "UIDropDownMenuTemplate")
+    charDropdown:SetPoint("TOPLEFT", 0, -124)
+    UIDropDownMenu_SetWidth(charDropdown, panel:GetWidth() - 64)
+
+    -- Header shown in session mode (three lines at fixed offsets)
+    local sessionTitle = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    sessionTitle:SetPoint("TOP", panel, "TOP", 0, -44)
+    sessionTitle:SetText("Current Session")
+    sessionTitle:SetTextColor(1, 1, 1)
+    sessionTitle:Hide()
+
+    local sessionChar = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    sessionChar:SetPoint("TOP", panel, "TOP", 0, -64)
+    sessionChar:SetTextColor(0.9, 0.9, 0.9)
+    sessionChar:Hide()
+
+    local sessionTime = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    sessionTime:SetPoint("TOP", panel, "TOP", 0, -80)
+    sessionTime:SetTextColor(0.65, 0.65, 0.65)
+    sessionTime:Hide()
+
+    local scrollFrame = CreateFrame("ScrollFrame", nil, panel, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("BOTTOMRIGHT", -30, 58)  -- bottom anchor is always the same
+
+    local function ApplyScrollFramePosition()
+        scrollFrame:ClearAllPoints()
+        if sessionMode then
+            scrollFrame:SetPoint("TOPLEFT", 12, -100)
+        else
+            scrollFrame:SetPoint("TOPLEFT", 12, -164)
+        end
+        scrollFrame:SetPoint("BOTTOMRIGHT", -30, 58)
+    end
+
+    ApplyScrollFramePosition()
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetWidth(scrollFrame:GetWidth())
+    scrollChild:SetHeight(1)
+    scrollFrame:SetScrollChild(scrollChild)
+
+    -- Horizontal scrollbar — shown when content is wider than the visible frame
+    local hScrollBar = CreateFrame("Slider", nil, panel)
+    hScrollBar:SetOrientation("HORIZONTAL")
+    hScrollBar:SetHeight(14)
+    hScrollBar:SetPoint("TOPLEFT",  scrollFrame, "BOTTOMLEFT",  0, -2)
+    hScrollBar:SetPoint("TOPRIGHT", scrollFrame, "BOTTOMRIGHT", 0, -2)
+
+    local hTrack = hScrollBar:CreateTexture(nil, "BACKGROUND")
+    hTrack:SetAllPoints()
+    hTrack:SetColorTexture(0.08, 0.08, 0.08, 0.8)
+
+    hScrollBar:SetThumbTexture("Interface\\Buttons\\WHITE8x8")
+    local hThumb = hScrollBar:GetThumbTexture()
+    hThumb:SetSize(32, 10)
+    hThumb:SetVertexColor(0.45, 0.45, 0.45, 1)
+
+    hScrollBar:SetMinMaxValues(0, 0)
+    hScrollBar:SetValue(0)
+    hScrollBar:SetScript("OnValueChanged", function(self, value)
+        scrollFrame:SetHorizontalScroll(value)
+    end)
+    hScrollBar:Hide()
+
+    local rows = {}
+
+    local COL_NODE   = 8
+    local COL_VISITS = 178
+    local COL_ITEMS  = 218
+    local COL_BAGS   = 258
+
+    -- Minimum content widths: right edge of last column + small margin
+    local MIN_W_ALL     = COL_ITEMS + 44   -- 262 — no Bags column
+    local MIN_W_SESSION = COL_BAGS  + 44   -- 302 — includes Bags column
+
+    -- Declared here so UpdateHScroll (below) can close over it correctly.
+    local sessionMode = false
+
+    local function UpdateHScroll()
+        local minW   = sessionMode and MIN_W_SESSION or MIN_W_ALL
+        local frameW = scrollFrame:GetWidth()
+        scrollChild:SetWidth(math.max(frameW, minW))
+        local range = math.max(0, minW - frameW)
+        if range > 0 then
+            hScrollBar:SetMinMaxValues(0, range)
+            hScrollBar:SetValue(math.min(hScrollBar:GetValue(), range))
+            hScrollBar:Show()
+        else
+            hScrollBar:SetValue(0)
+            scrollFrame:SetHorizontalScroll(0)
+            hScrollBar:Hide()
+        end
+    end
+
+    local function AddRow(y, indent, nodeText, visitsText, itemsText, font, r, g, b)
+        local n = scrollChild:CreateFontString(nil, "OVERLAY", font)
+        n:SetPoint("TOPLEFT", COL_NODE + indent, -y)
+        n:SetWidth(165 - indent)
+        n:SetJustifyH("LEFT")
+        n:SetText(nodeText)
+        if r then n:SetTextColor(r, g, b) end
+        table.insert(rows, n)
+
+        if visitsText then
+            local v = scrollChild:CreateFontString(nil, "OVERLAY", font)
+            v:SetPoint("TOPLEFT", COL_VISITS, -y)
+            v:SetWidth(36)
+            v:SetJustifyH("RIGHT")
+            v:SetText(visitsText)
+            if r then v:SetTextColor(r, g, b) end
+            table.insert(rows, v)
+        end
+
+        if itemsText then
+            local it = scrollChild:CreateFontString(nil, "OVERLAY", font)
+            it:SetPoint("TOPLEFT", COL_ITEMS, -y)
+            it:SetWidth(36)
+            it:SetJustifyH("RIGHT")
+            it:SetText(itemsText)
+            if r then it:SetTextColor(r, g, b) end
+            table.insert(rows, it)
+        end
+    end
+
+    local function AddSep(y)
+        local sep = scrollChild:CreateTexture(nil, "ARTWORK")
+        sep:SetColorTexture(0.35, 0.35, 0.35, 0.6)
+        sep:SetHeight(1)
+        sep:SetPoint("TOPLEFT", 4, -y)
+        sep:SetPoint("TOPRIGHT", -4, -y)
+        table.insert(rows, sep)
+    end
+
+    -- Shared helper: renders zone/node rows for one block of nodeStats.
+    -- nodeStats mirrors GatherMapDB.stats[charKey] or sessionStats.
+    -- showBags: when true, adds a right-anchored "Bags" column (session mode only).
+    local function RenderBlock(nodeStats, y, showBags)
+        AddRow(y, 0, "Node Type", "Nodes", "Items", "GameFontNormalSmall", 0.6, 0.6, 0.6)
+        if showBags then
+            local bagsHdr = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            bagsHdr:SetPoint("TOPLEFT", COL_BAGS, -y)
+            bagsHdr:SetWidth(36)
+            bagsHdr:SetJustifyH("RIGHT")
+            bagsHdr:SetText("Bags")
+            bagsHdr:SetTextColor(0.6, 0.6, 0.6)
+            table.insert(rows, bagsHdr)
+        end
+        y = y + 4
+        AddSep(y)
+        y = y + 8
+
+        local zoneMap = {}
+        for nodeName, entry in pairs(nodeStats) do
+            if type(entry) == "table" and entry.zones then
+                local typeOk = (filterType == nil) or (nameTypeMap[nodeName] == filterType)
+                local nameOk = (filterName == nil) or (nodeName == filterName)
+                if typeOk and nameOk then
+                    for zoneName, zoneVisits in pairs(entry.zones) do
+                        zoneMap[zoneName] = zoneMap[zoneName] or {}
+                        table.insert(zoneMap[zoneName], {
+                            name    = nodeName,
+                            visits  = zoneVisits,
+                            items   = entry.items or entry.total or 0,
+                            itemIDs = entry.itemIDs,
+                        })
+                    end
+                end
+            end
+        end
+
+        local zones = {}
+        for z in pairs(zoneMap) do table.insert(zones, z) end
+        table.sort(zones)
+
+        for _, zoneName in ipairs(zones) do
+            local zLabel = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            zLabel:SetPoint("TOPLEFT", COL_NODE, -y)
+            zLabel:SetText("|cffadd8e6" .. zoneName .. "|r")
+            table.insert(rows, zLabel)
+            y = y + 18
+
+            local nodeList = zoneMap[zoneName]
+            table.sort(nodeList, function(a, b) return a.visits > b.visits end)
+
+            for _, node in ipairs(nodeList) do
+                AddRow(y, 12, node.name, tostring(node.visits), tostring(node.items),
+                    "GameFontHighlight", 0.9, 0.9, 0.9)
+                if showBags and node.itemIDs and next(node.itemIDs) then
+                    local refName
+                    for id in pairs(node.itemIDs) do
+                        refName = GetItemInfo(id)
+                        if refName then break end
+                    end
+                    local count = CountBagsByName(refName)
+                    local bagFs = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+                    bagFs:SetPoint("TOPLEFT", COL_BAGS, -y)
+                    bagFs:SetWidth(36)
+                    bagFs:SetJustifyH("RIGHT")
+                    bagFs:SetText(tostring(count))
+                    bagFs:SetTextColor(0.9, 0.9, 0.9)
+                    table.insert(rows, bagFs)
+                end
+                y = y + 17
+            end
+            y = y + 4
+        end
+
+        y = y + 6
+        AddSep(y)
+        y = y + 10
+        return y
+    end
+
+    Populate = function()
+        -- Rebuild name→type lookup from all saved nodes
+        wipe(nameTypeMap)
+        for _, nodes in pairs(GatherMapDB.nodes) do
+            for _, node in ipairs(nodes) do
+                if node.name and node.type and not nameTypeMap[node.name] then
+                    nameTypeMap[node.name] = node.type
+                end
+            end
+        end
+
+        for _, r in ipairs(rows) do r:Hide() end
+        wipe(rows)
+
+        local y = 0
+
+        if sessionMode then
+            charDropdown:Hide()
+
+            local charKey = UnitName("player") .. "-" .. GetRealmName()
+            local sessCharStats = sessionStats[charKey]
+
+            sessionChar:SetText(charKey)
+            sessionTime:SetText("Started: " .. sessionStartTime)
+
+            if not sessCharStats or not next(sessCharStats) then
+                local lbl = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                lbl:SetPoint("TOPLEFT", COL_NODE, -y)
+                lbl:SetText("|cff888888No stats recorded this session yet.|r")
+                table.insert(rows, lbl)
+                scrollChild:SetHeight(y + 20)
+                return
+            end
+
+            y = RenderBlock(sessCharStats, y, true)
+        else
+            charDropdown:Show()
+
+            local stats = GatherMapDB.stats
+            if not stats or not next(stats) then
+                local lbl = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                lbl:SetPoint("TOPLEFT", 4, 0)
+                lbl:SetText("|cff888888No stats recorded yet.|r")
+                table.insert(rows, lbl)
+                scrollChild:SetHeight(20)
+                return
+            end
+
+            local chars = {}
+            if selectedChar == "ALL" then
+                for charKey in pairs(stats) do table.insert(chars, charKey) end
+                table.sort(chars)
+            elseif selectedChar and stats[selectedChar] then
+                chars = { selectedChar }
+            end
+
+            for _, charKey in ipairs(chars) do
+                local hdr = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+                hdr:SetPoint("TOPLEFT", COL_NODE, -y)
+                hdr:SetText("|cffffff00" .. charKey .. "|r")
+                table.insert(rows, hdr)
+                y = y + 22
+                y = RenderBlock(stats[charKey], y)
+            end
+        end
+
+        scrollChild:SetHeight(math.max(y, 20))
+        UpdateHScroll()
+    end
+
+    local clearStatsBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    clearStatsBtn:SetSize(100, 20)
+    clearStatsBtn:SetPoint("BOTTOMLEFT", 12, 12)
+    clearStatsBtn:SetText("Clear Stats")
+    clearStatsBtn:GetFontString():SetTextColor(0.6, 0.6, 0.6)
+    clearStatsBtn:SetScript("OnClick", function()
+        StaticPopup_Show("GATHERMAP_CONFIRM_CLEAR_STATS")
+    end)
+
+    local sessionBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    sessionBtn:SetSize(110, 22)
+    sessionBtn:SetPoint("BOTTOMRIGHT", -12, 12)
+    sessionBtn:SetText("Session Stats")
+    sessionBtn:SetScript("OnClick", function()
+        sessionMode = not sessionMode
+        sessionBtn:SetText(sessionMode and "All Stats" or "Session Stats")
+        viewLabel:SetText(sessionMode and "Session" or "All")
+        scrollFrame:SetHorizontalScroll(0)
+        hScrollBar:SetValue(0)
+        if sessionMode then
+            allStatsLabel:Hide()
+            sessionTitle:Show()
+            sessionChar:Show()
+            sessionTime:Show()
+            filterTypeDropdown:Hide()
+            filterSubArrow:Hide()
+            filterNameDropdown:Hide()
+        else
+            allStatsLabel:Show()
+            sessionTitle:Hide()
+            sessionChar:Hide()
+            sessionTime:Hide()
+            filterTypeDropdown:Show()
+            if filterType then
+                filterSubArrow:Show()
+                filterNameDropdown:Show()
+            end
+            UIDropDownMenu_SetWidth(charDropdown, panel:GetWidth() - 64)
+        end
+        ApplyScrollFramePosition()
+        Populate()
+    end)
+
+    local function InitDropdown(self, level)
+        local info = UIDropDownMenu_CreateInfo()
+        local stats = GatherMapDB.stats or {}
+
+        info.text  = "All Characters"
+        info.value = "ALL"
+        info.checked = (selectedChar == "ALL")
+        info.func  = function()
+            selectedChar = "ALL"
+            UIDropDownMenu_SetText(charDropdown, "All Characters")
+            Populate()
+        end
+        UIDropDownMenu_AddButton(info, level)
+
+        local chars = {}
+        for charKey in pairs(stats) do table.insert(chars, charKey) end
+        table.sort(chars)
+
+        for _, charKey in ipairs(chars) do
+            info = UIDropDownMenu_CreateInfo()
+            info.text    = charKey
+            info.value   = charKey
+            info.checked = (selectedChar == charKey)
+            info.func    = function()
+                selectedChar = charKey
+                UIDropDownMenu_SetText(charDropdown, charKey)
+                Populate()
+            end
+            UIDropDownMenu_AddButton(info, level)
+        end
+    end
+
+    UIDropDownMenu_Initialize(charDropdown, InitDropdown)
+
+    panel:SetScript("OnShow", function()
+        local w = panel:GetWidth() - 64
+        if sessionMode then
+            sessionTitle:Show()
+            sessionChar:Show()
+            sessionTime:Show()
+            filterTypeDropdown:Hide()
+            filterSubArrow:Hide()
+            filterNameDropdown:Hide()
+        else
+            sessionTitle:Hide()
+            sessionChar:Hide()
+            sessionTime:Hide()
+            UIDropDownMenu_SetWidth(filterTypeDropdown, w)
+            UIDropDownMenu_SetWidth(filterNameDropdown, w - 20)
+            filterTypeDropdown:Show()
+            if filterType then
+                filterSubArrow:Show()
+                filterNameDropdown:Show()
+            end
+            UIDropDownMenu_SetWidth(charDropdown, w)
+        end
+        ApplyScrollFramePosition()
+        local currentChar = UnitName("player") .. "-" .. GetRealmName()
+        local stats = GatherMapDB.stats or {}
+        if selectedChar == nil then
+            selectedChar = stats[currentChar] and currentChar or "ALL"
+        end
+        UIDropDownMenu_SetText(charDropdown,
+            selectedChar == "ALL" and "All Characters" or selectedChar)
+        UIDropDownMenu_Initialize(charDropdown, InitDropdown)
+        Populate()
+    end)
+    panel:SetResizable(true)
+    panel:SetResizeBounds(240, 250, 700, 900)
+
+    local resizeHandle = CreateFrame("Button", nil, panel)
+    resizeHandle:SetSize(16, 16)
+    resizeHandle:SetPoint("BOTTOMRIGHT", -2, 2)
+    resizeHandle:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+    resizeHandle:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+    resizeHandle:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+    resizeHandle:SetScript("OnMouseDown", function(self, button)
+        if button == "LeftButton" then panel:StartSizing("BOTTOMRIGHT") end
+    end)
+    resizeHandle:SetScript("OnMouseUp", function()
+        panel:StopMovingOrSizing()
+        local w = panel:GetWidth() - 64
+        if not sessionMode then
+            UIDropDownMenu_SetWidth(filterTypeDropdown, w)
+            UIDropDownMenu_SetWidth(filterNameDropdown, w - 20)
+            UIDropDownMenu_SetWidth(charDropdown, w)
+        end
+        Populate()
+    end)
+
+    panel.Refresh = Populate
+
+    table.insert(UISpecialFrames, "GatherMap_StatsPanel")
+    return panel
+end
+
+-- ============================================================
+-- Confirmation Dialog
+-- ============================================================
+local _confirmClearNodes = false
+local _confirmClearStats = false  -- shared flags; set by EditBoxOnTextChanged, checked by OnAccept
+
+StaticPopupDialogs["GATHERMAP_CONFIRM_CLEAR"] = {
+    text = "This will delete ALL nodes for ALL characters.\nType |cffff4444delete|r to confirm.",
+    button1 = "Confirm",
+    button2 = "Cancel",
+    hasEditBox = true,
+    maxLetters = 6,
+    OnShow = function(self)
+        _confirmClearNodes = false
+        self.button1:Disable()
+        self.editBox:SetFocus()
+    end,
+    EditBoxOnTextChanged = function(self)
+        _confirmClearNodes = self:GetText():upper() == "DELETE"
+        if _confirmClearNodes then
+            self:GetParent().button1:Enable()
+        else
+            self:GetParent().button1:Disable()
+        end
+    end,
+    EditBoxOnEnterPressed = function(self)
+        if _confirmClearNodes then
+            self:GetParent().button1:Click()
+        end
+    end,
+    OnAccept = function()
+        if not _confirmClearNodes then return end
+        _confirmClearNodes = false
+        GatherMapDB.nodes = {}
+        GatherMapCharDB.hiddenNodes = {}
+        RefreshPins()
+        GatherMap_OptionsPanel:Hide()
+        print("|cff00ff00GatherMap|r all nodes cleared.")
+    end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+StaticPopupDialogs["GATHERMAP_CONFIRM_CLEAR_STATS"] = {
+    text = "This will delete ALL stats for ALL characters.\nType |cffff4444delete|r to confirm.",
+    button1 = "Confirm",
+    button2 = "Cancel",
+    hasEditBox = true,
+    maxLetters = 6,
+    OnShow = function(self)
+        _confirmClearStats = false
+        self.button1:Disable()
+        self.editBox:SetFocus()
+    end,
+    EditBoxOnTextChanged = function(self)
+        _confirmClearStats = self:GetText():upper() == "DELETE"
+        if _confirmClearStats then
+            self:GetParent().button1:Enable()
+        else
+            self:GetParent().button1:Disable()
+        end
+    end,
+    EditBoxOnEnterPressed = function(self)
+        if _confirmClearStats then
+            self:GetParent().button1:Click()
+        end
+    end,
+    OnAccept = function()
+        if not _confirmClearStats then return end
+        _confirmClearStats = false
+        GatherMapDB.stats = {}
+        GatherMap_StatsPanel:Hide()
+        print("|cff00ff00GatherMap|r all stats cleared.")
+    end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+-- ============================================================
+-- Options Panel
+-- ============================================================
+local function CreateOptionsPanel(statsPanel)
+    local panel = CreateFrame("Frame", "GatherMap_OptionsPanel", UIParent, "BackdropTemplate")
+    panel:SetPoint("CENTER")
+    panel:SetFrameStrata("DIALOG")
+    panel:SetMovable(true)
+    panel:EnableMouse(true)
+    panel:SetBackdrop({
+        bgFile   = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 32, edgeSize = 32,
+        insets = { left = 11, right = 12, top = 12, bottom = 11 },
+    })
+    panel:Hide()
+
+    -- Title bar — drag handle and home for title text + close button
+    local titleBar = CreateFrame("Frame", nil, panel)
+    titleBar:SetHeight(28)
+    titleBar:SetPoint("TOPLEFT", 8, -8)
+    titleBar:SetPoint("TOPRIGHT", -8, -8)
+    local titleBarBg = titleBar:CreateTexture(nil, "BACKGROUND")
+    titleBarBg:SetAllPoints()
+    titleBarBg:SetColorTexture(0, 0, 0, 0.4)
+    titleBar:EnableMouse(true)
+    titleBar:RegisterForDrag("LeftButton")
+    titleBar:SetScript("OnDragStart", function() panel:StartMoving() end)
+    titleBar:SetScript("OnDragStop", function() panel:StopMovingOrSizing() end)
+
+    local closeBtn = CreateFrame("Button", nil, titleBar, "UIPanelCloseButton")
+    closeBtn:SetPoint("RIGHT", titleBar, "RIGHT", 4, 0)
+    closeBtn:SetScript("OnClick", function() panel:Hide() end)
+
+    local optHelpBtn = CreateHelpButton(titleBar, panel,
+        "GatherMap Options\n\n" ..
+        "World Map Icon Size — sets the size of node icons on the world map.\n\n" ..
+        "Minimap Icon Size — sets the size of node icons on the minimap. Icons appear as colored rings, with each node name assigned a distinct color within its type's color family.\n\n" ..
+        "Clear All Nodes — permanently removes all saved node locations. You will be prompted to type 'delete' to confirm.\n\n" ..
+        "View Stats — opens the statistics window.\n\n" ..
+        "Show All Ore/Herbs/Lumber — toggles an entire node type on or off.\n\n" ..
+        "Node Types To Display — show or hide individual node names.")
+    optHelpBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
+
+    local title = titleBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+    title:SetPoint("CENTER", titleBar, "CENTER", -16, 0)
+    title:SetText("GatherMap Options")
+
+    local y = -44
+
+    -- World map icon size slider
+    local sliderLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    sliderLabel:SetPoint("TOPLEFT", 20, y)
+    sliderLabel:SetText("World Map Icon Size")
+    y = y - 26
+
+    local slider = CreateFrame("Slider", "GatherMapIconSizeSlider", panel, "OptionsSliderTemplate")
+    slider:SetPoint("TOPLEFT", 20, y)
+    slider:SetWidth(200)
+    slider:SetMinMaxValues(10, 50)
+    slider:SetValueStep(1)
+    slider:SetValue(GatherMapCharDB.iconSize or 17)
+    slider:SetObeyStepOnDrag(true)
+    GatherMapIconSizeSliderLow:SetText("10")
+    GatherMapIconSizeSliderHigh:SetText("50")
+    GatherMapIconSizeSliderText:SetText("Size: " .. (GatherMapCharDB.iconSize or 17))
+    slider:SetScript("OnValueChanged", function(self, val)
+        val = math.floor(val)
+        GatherMapCharDB.iconSize = val
+        GatherMapIconSizeSliderText:SetText("Size: " .. val)
+        RefreshPins()
+    end)
+    y = y - 42
+
+    -- Minimap icon size slider
+    local minimapSliderLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    minimapSliderLabel:SetPoint("TOPLEFT", 20, y)
+    minimapSliderLabel:SetText("Minimap Icon Size")
+    y = y - 26
+
+    local minimapSlider = CreateFrame("Slider", "GatherMapMinimapIconSizeSlider", panel, "OptionsSliderTemplate")
+    minimapSlider:SetPoint("TOPLEFT", 20, y)
+    minimapSlider:SetWidth(200)
+    minimapSlider:SetMinMaxValues(6, 24)
+    minimapSlider:SetValueStep(1)
+    minimapSlider:SetValue(GatherMapCharDB.minimapIconSize or 12)
+    minimapSlider:SetObeyStepOnDrag(true)
+    GatherMapMinimapIconSizeSliderLow:SetText("6")
+    GatherMapMinimapIconSizeSliderHigh:SetText("24")
+    GatherMapMinimapIconSizeSliderText:SetText("Size: " .. (GatherMapCharDB.minimapIconSize or 12))
+    minimapSlider:SetScript("OnValueChanged", function(self, val)
+        val = math.floor(val)
+        GatherMapCharDB.minimapIconSize = val
+        GatherMapMinimapIconSizeSliderText:SetText("Size: " .. val)
+        RefreshMinimapPins()
+    end)
+    y = y - 50
+
+    -- Clear button
+    local clearBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    clearBtn:SetSize(120, 20)
+    clearBtn:SetPoint("TOPLEFT", 20, y)
+    clearBtn:SetText("Clear All Nodes")
+    clearBtn:GetFontString():SetTextColor(0.6, 0.6, 0.6)
+    clearBtn:SetScript("OnClick", function()
+        StaticPopup_Show("GATHERMAP_CONFIRM_CLEAR")
+    end)
+    y = y - 28
+
+    local statsBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    statsBtn:SetSize(120, 22)
+    statsBtn:SetPoint("TOPLEFT", 20, y)
+    statsBtn:SetText("View Stats")
+    statsBtn:SetScript("OnClick", function()
+        if statsPanel:IsShown() then
+            statsPanel:Hide()
+        else
+            statsPanel:ClearAllPoints()
+            statsPanel:SetPoint("TOPLEFT", panel, "TOPRIGHT", 10, 0)
+            statsPanel:Show()
+        end
+    end)
+    y = y - 16
+
+    -- Master type toggles
+    local function AddStaticCheckbox(label, getVal, setVal)
+        local cb = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+        cb:SetPoint("TOPLEFT", 20, y)
+        cb:SetChecked(getVal())
+        cb.text:SetText(label)
+        cb:SetScript("OnClick", function(self)
+            setVal(self:GetChecked())
+            RefreshPins()
+            RefreshMinimapPins()
+        end)
+        y = y - 28
+        return cb
+    end
+
+    AddStaticCheckbox("Show All Ore", function()
+        return GatherMapCharDB.showOre ~= false
+    end, function(val)
+        GatherMapCharDB.showOre = val
+    end)
+
+    AddStaticCheckbox("Show All Herbs", function()
+        return GatherMapCharDB.showHerb ~= false
+    end, function(val)
+        GatherMapCharDB.showHerb = val
+    end)
+
+    AddStaticCheckbox("Show All Lumber", function()
+        return GatherMapCharDB.showLumber ~= false
+    end, function(val)
+        GatherMapCharDB.showLumber = val
+    end)
+
+    -- Separator
+    local sep = panel:CreateTexture(nil, "ARTWORK")
+    sep:SetColorTexture(0.4, 0.4, 0.4, 0.6)
+    sep:SetHeight(1)
+    sep:SetPoint("TOPLEFT", 16, y)
+    sep:SetPoint("TOPRIGHT", -16, y)
+    y = y - 14
+
+    -- Node Types header
+    local nodeHeader = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    nodeHeader:SetPoint("TOPLEFT", 20, y)
+    nodeHeader:SetText("Node Types To Display")
+    y = y - 26
+
+    -- Fixed scroll frame for node list
+    local SCROLL_H = 160
+    local scrollFrame = CreateFrame("ScrollFrame", nil, panel, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", 12, y)
+    scrollFrame:SetSize(220, SCROLL_H)
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetWidth(scrollFrame:GetWidth())
+    scrollChild:SetHeight(1)
+    scrollFrame:SetScrollChild(scrollChild)
+
+    panel:SetWidth(260)
+    panel:SetHeight(-(y) + SCROLL_H + 20)
+
+    -- Collapse state — starts expanded
+    local collapsed = { Ore = false, Herb = false, Lumber = false }
+
+    local groups = {
+        { type = "Ore",    color = "|cffaaaaff" },
+        { type = "Herb",   color = "|cff88ff88" },
+        { type = "Lumber", color = "|cffdd9944" },
+    }
+
+    local dynamicFrames = {}
+    local RebuildNodeList  -- forward declare so header buttons can call it
+
+    RebuildNodeList = function()
+        for _, f in ipairs(dynamicFrames) do f:Hide() end
+        wipe(dynamicFrames)
+
+        GatherMapCharDB.hiddenNodes = GatherMapCharDB.hiddenNodes or {}
+
+        -- Collect unique node names per group
+        local names = { Ore = {}, Herb = {}, Lumber = {} }
+        local seen = {}
+        for _, zoneNodes in pairs(GatherMapDB.nodes) do
+            for _, node in ipairs(zoneNodes) do
+                if node.name and node.type and not seen[node.name] then
+                    seen[node.name] = true
+                    if names[node.type] then
+                        table.insert(names[node.type], node.name)
+                    end
+                end
+            end
+        end
+        for _, g in ipairs(groups) do table.sort(names[g.type]) end
+
+        local dy = 0
+        local hasAny = false
+
+        for _, group in ipairs(groups) do
+            local groupNames = names[group.type]
+            if #groupNames > 0 then
+                hasAny = true
+
+                -- Clickable header
+                local headerBtn = CreateFrame("Button", nil, scrollChild)
+                headerBtn:SetHeight(22)
+                headerBtn:SetPoint("TOPLEFT", 2, -dy)
+                headerBtn:SetPoint("TOPRIGHT", -4, -dy)
+
+                local arrow = collapsed[group.type] and ">" or "v"
+                local headerLabel = headerBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                headerLabel:SetPoint("LEFT", 4, 0)
+                headerLabel:SetText(group.color .. arrow .. " " .. group.type .. " (" .. #groupNames .. ")|r")
+
+                headerBtn:SetScript("OnClick", function()
+                    collapsed[group.type] = not collapsed[group.type]
+                    RebuildNodeList()
+                end)
+                table.insert(dynamicFrames, headerBtn)
+                dy = dy + 24
+
+                -- Checkboxes (if not collapsed)
+                if not collapsed[group.type] then
+                    for _, name in ipairs(groupNames) do
+                        local cb = CreateFrame("CheckButton", nil, scrollChild, "UICheckButtonTemplate")
+                        cb:SetPoint("TOPLEFT", 10, -dy)
+                        cb:SetChecked(not GatherMapCharDB.hiddenNodes[name])
+                        cb.text:SetText(name)
+                        cb:SetScript("OnClick", function(self)
+                            if self:GetChecked() then
+                                GatherMapCharDB.hiddenNodes[name] = nil
+                            else
+                                GatherMapCharDB.hiddenNodes[name] = true
+                            end
+                            RefreshPins()
+                            RefreshMinimapPins()
+                        end)
+                        table.insert(dynamicFrames, cb)
+                        dy = dy + 26
+                    end
+                    dy = dy + 4
+                end
+            end
+        end
+
+        if not hasAny then
+            local lbl = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            lbl:SetPoint("TOPLEFT", 4, -dy)
+            lbl:SetText("|cff888888No nodes discovered yet|r")
+            table.insert(dynamicFrames, lbl)
+            dy = dy + 20
+        end
+
+        scrollChild:SetHeight(math.max(dy, 10))
+    end
+
+    panel:SetScript("OnShow", RebuildNodeList)
+    table.insert(UISpecialFrames, "GatherMap_OptionsPanel")
+
+    return panel
+end
+
+-- ============================================================
+-- Node Detection
+-- ============================================================
+
+-- Primary: identify node type from the game object's own display name,
+-- read from UnitName("target") at cast time. Mining nodes consistently
+-- use "Vein", "Deposit", "Seam", or "Lode"; lumber nodes use "Timber",
+-- "Log", etc. Herb nodes are just named after the plant with no suffix.
+local function GetNodeTypeFromNodeName(nodeName)
+    if not nodeName then return nil end
+    local lower = nodeName:lower()
+    for _, kw in ipairs(ORE_NODE_KEYWORDS) do
+        if lower:find(kw) then return "Ore" end
+    end
+    for _, kw in ipairs(LUMBER_NODE_KEYWORDS) do
+        if lower:find(kw) then return "Lumber" end
+    end
+    return "Herb"
+end
+
+-- Fallback: identify node type from a looted item's subclass / name.
+-- Used only when no cast was detected (instant gathers, unknown target).
+local function GetNodeTypeFromItem(itemName, subclass)
+    if subclass then
+        local lowerSub = subclass:lower()
+        for _, keyword in ipairs(ORE_SUBCLASSES) do
+            if lowerSub:find(keyword) then return "Ore" end
+        end
+        for _, keyword in ipairs(HERB_SUBCLASSES) do
+            if lowerSub:find(keyword) then return "Herb" end
+        end
+        for _, keyword in ipairs(LUMBER_SUBCLASSES) do
+            if lowerSub:find(keyword) then return "Lumber" end
+        end
+    end
+    -- Subclass too generic or "Junk" — fall back to item name
+    if itemName and subclass then
+        local lowerName = itemName:lower()
+        local lowerSub  = subclass:lower()
+        -- Lumber name check runs for any unrecognized subclass (e.g. "Other")
+        for _, keyword in ipairs(LUMBER_SUBCLASSES) do
+            if lowerName:find(keyword) then return "Lumber" end
+        end
+        -- Herb and ore name checks are gated to "junk" or "other" only
+        if lowerSub == "junk" or lowerSub == "other" then
+            for _, keyword in ipairs(HERB_NAMES) do
+                if lowerName:find(keyword) then return "Herb" end
+            end
+            for _, keyword in ipairs(ORE_NAMES) do
+                if lowerName:find(keyword) then return "Ore" end
+            end
+        end
+    end
+    return nil
+end
+
+local DEDUP_THRESHOLD = 0.002  -- ~0.2% of map width; nodes respawn at exact positions
+
+local function SaveNode(mapID, x, y, nodeType, nodeName, nodeIcon, itemCount, itemIDs)
+    local name    = nodeName or (nodeType .. " Node")
+    local charKey = UnitName("player") .. "-" .. GetRealmName()
+    local mapInfo = C_Map.GetMapInfo(mapID)
+    local zoneName = mapInfo and mapInfo.name or "Unknown"
+
+    GatherMapDB.nodes[mapID] = GatherMapDB.nodes[mapID] or {}
+
+    -- Dedup pass 1: exact name match within threshold
+    local existingNode = nil
+    for _, node in ipairs(GatherMapDB.nodes[mapID]) do
+        if node.name == name then
+            local dx = node.x - x
+            local dy = node.y - y
+            if (dx * dx + dy * dy) < (DEDUP_THRESHOLD * DEDUP_THRESHOLD) then
+                existingNode = node
+                break
+            end
+        end
+    end
+
+    -- Dedup pass 2: same type within threshold (catches generic→specific upgrades,
+    -- e.g. "Herb Node" from a junk-only gather later identified as "Starlight Rose")
+    if not existingNode then
+        local genericName = nodeType .. " Node"
+        for _, node in ipairs(GatherMapDB.nodes[mapID]) do
+            if node.type == nodeType then
+                local dx = node.x - x
+                local dy = node.y - y
+                if (dx * dx + dy * dy) < (DEDUP_THRESHOLD * DEDUP_THRESHOLD) then
+                    existingNode = node
+                    -- Upgrade from generic name to specific if we now have one
+                    if name ~= genericName and existingNode.name == genericName then
+                        existingNode.name = name
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    local nodeID
+    if existingNode then
+        -- Reuse existing pin, update icon if we now have one
+        nodeID = existingNode.id
+        if nodeIcon and not existingNode.icon then
+            existingNode.icon = nodeIcon
+        end
+    else
+        -- New node location — assign a unique ID and add to the list
+        nodeID = GatherMapDB.nextNodeID
+        GatherMapDB.nextNodeID = nodeID + 1
+        table.insert(GatherMapDB.nodes[mapID], {
+            id   = nodeID,
+            x    = x,
+            y    = y,
+            type = nodeType,
+            name = name,
+            icon = nodeIcon,
+        })
+    end
+
+    -- Per-node stats (per character)
+    if nodeID then
+        GatherMapDB.nodeStats[nodeID] = GatherMapDB.nodeStats[nodeID] or {}
+        local ns = GatherMapDB.nodeStats[nodeID][charKey]
+        if not ns then
+            ns = { visits = 0, items = 0 }
+            GatherMapDB.nodeStats[nodeID][charKey] = ns
+        end
+        ns.visits = ns.visits + 1
+        ns.items  = ns.items + (itemCount or 1)
+    end
+
+    -- Aggregate stats (unchanged — feeds the stats window)
+    GatherMapDB.stats[charKey] = GatherMapDB.stats[charKey] or {}
+    local entry = GatherMapDB.stats[charKey][name]
+    if type(entry) ~= "table" then
+        entry = { visits = 0, items = 0, zones = {} }
+        GatherMapDB.stats[charKey][name] = entry
+    end
+    entry.visits = (entry.visits or entry.total or 0) + 1
+    entry.items  = (entry.items or entry.total or 0) + (itemCount or 1)
+    entry.total  = nil
+    entry.zones[zoneName] = (entry.zones[zoneName] or 0) + 1
+
+    -- Session stats (resets each login, same structure as GatherMapDB.stats)
+    sessionStats[charKey] = sessionStats[charKey] or {}
+    local sessEntry = sessionStats[charKey][name]
+    if type(sessEntry) ~= "table" then
+        sessEntry = { visits = 0, items = 0, zones = {}, itemIDs = {} }
+        sessionStats[charKey][name] = sessEntry
+    end
+    sessEntry.visits = sessEntry.visits + 1
+    sessEntry.items  = sessEntry.items  + (itemCount or 1)
+    sessEntry.zones[zoneName] = (sessEntry.zones[zoneName] or 0) + 1
+    if itemIDs then
+        for id in pairs(itemIDs) do sessEntry.itemIDs[id] = true end
+    end
+
+    if WorldMapFrame:IsShown() then
+        RefreshPins()
+    end
+    RefreshMinimapPins()
+    if GatherMap_StatsPanel and GatherMap_StatsPanel:IsShown() then
+        GatherMap_StatsPanel:Refresh()
+    end
+end
+
+-- Set when the player starts casting at a 0-health object (a gathering node).
+-- Persists through monster fights so monster-node loot is recorded at the right spot.
+local pendingGather = nil
+
+local function OnSpellCastStart(unit)
+    if unit ~= "player" then return end
+    if not (UnitExists("target") and UnitMaxHealth("target") == 0) then return end
+
+    local mapID = C_Map.GetBestMapForUnit("player")
+    if not mapID then return end
+    local pos = C_Map.GetPlayerMapPosition(mapID, "player")
+    if not pos then return end
+
+    -- Read the node's display name directly from the targeted game object.
+    -- This is locale-independent and works across all expansions.
+    local nodeName = UnitName("target")
+    local nodeType = GetNodeTypeFromNodeName(nodeName)
+
+    pendingGather = {
+        mapID    = mapID,
+        x        = pos.x,
+        y        = pos.y,
+        time     = GetTime(),
+        nodeType = nodeType,
+        nodeName = nodeName,
+    }
+end
+
+-- Loot session: CHAT_MSG_LOOT fires once per item, so we batch items that
+-- arrive within a short window and treat them as one gather event.
+local lootSession   = nil  -- { mapID, posX, posY, items={{link,qty},...} }
+local lootSessionID = 0    -- incremented each new session; used to discard stale timers
+
+local function ProcessLootSession(session)
+    -- Fast path: node type and name were captured at cast time from the game
+    -- object itself. No GetItemInfo calls or item analysis needed.
+    if session.nodeType then
+        local totalItems = 0
+        local itemIDs = {}
+        for _, item in ipairs(session.items) do
+            totalItems = totalItems + item.qty
+            itemIDs[item.id] = true
+        end
+
+        if GatherMapDB.debug then
+            print(string.format("|cff00ff00GatherMap debug|r cast-id: %s (%s), %d items in %d slot(s)",
+                tostring(session.nodeName), session.nodeType, totalItems, #session.items))
+        end
+
+        SaveNode(session.mapID, session.posX, session.posY,
+                 session.nodeType, session.nodeName, nil, totalItems, itemIDs)
+        return
+    end
+
+    -- Fallback: no cast was detected (instant gather or unknown target).
+    -- Infer node type and name from item subclasses/names as before.
+    local function TryProcess(attempt)
+        local anyNil = false
+        local qualifying = {}
+
+        for _, item in ipairs(session.items) do
+            local name, _, quality, _, _, _, subclass, _, _, icon = GetItemInfo(item.id)
+            if name == nil then
+                anyNil = true
+            else
+                local nType = GetNodeTypeFromItem(name, subclass)
+                if nType and not IGNORED_ITEMS[name] then
+                    table.insert(qualifying, {
+                        id      = item.id,
+                        nType   = nType,
+                        name    = name,
+                        icon    = icon,
+                        quality = quality or 0,
+                        qty     = item.qty,
+                    })
+                end
+            end
+        end
+
+        table.sort(qualifying, function(a, b)
+            if a.quality ~= b.quality then return a.quality > b.quality end
+            return a.qty > b.qty
+        end)
+
+        local nodeType, itemName, itemIcon, totalItems, itemIDs = nil, nil, nil, 0, nil
+        if qualifying[1] then
+            nodeType = qualifying[1].nType
+            itemIcon = qualifying[1].icon
+            itemName = qualifying[1].quality > 0 and qualifying[1].name or nil
+            itemIDs  = {}
+            for _, item in ipairs(qualifying) do
+                if item.nType == nodeType then
+                    totalItems = totalItems + item.qty
+                    itemIDs[item.id] = true
+                end
+            end
+        end
+
+        if GatherMapDB.debug and not anyNil then
+            print("|cff00ff00GatherMap debug|r fallback item detection:")
+            for _, item in ipairs(session.items) do
+                local name, _, quality, _, _, _, subclass = GetItemInfo(item.id)
+                print(string.format("  [%d] %s — subclass: %s, quality: %s",
+                    item.id, tostring(name), tostring(subclass), tostring(quality)))
+            end
+        end
+
+        if nodeType then
+            SaveNode(session.mapID, session.posX, session.posY, nodeType, itemName, itemIcon, totalItems, itemIDs)
+        elseif anyNil and attempt < 5 then
+            C_Timer.After(0.5, function() TryProcess(attempt + 1) end)
+        end
+    end
+
+    TryProcess(1)
+end
+
+local function OnChatMsgLoot(msg)
+    -- All item loot messages contain |Hitem:ID:...|h — extract the numeric item ID
+    local itemID = tonumber(msg:match("|Hitem:(%d+)"))
+    if not itemID then return end
+
+    -- Extract stack quantity; "x5" suffix means 5, absent means 1
+    local qty = tonumber(msg:match("x(%d+)")) or 1
+
+    if not lootSession then
+        -- First item of a new gather event — capture position and node info now
+        local mapID, posX, posY, nodeType, nodeName
+        if pendingGather and (GetTime() - pendingGather.time) <= 300 then
+            mapID     = pendingGather.mapID
+            posX      = pendingGather.x
+            posY      = pendingGather.y
+            nodeType  = pendingGather.nodeType
+            nodeName  = pendingGather.nodeName
+            pendingGather = nil
+        else
+            pendingGather = nil
+            mapID = C_Map.GetBestMapForUnit("player")
+            if not mapID then return end
+            local pos = C_Map.GetPlayerMapPosition(mapID, "player")
+            if not pos then return end
+            posX, posY = pos.x, pos.y
+        end
+
+        lootSessionID = lootSessionID + 1
+        local myID = lootSessionID
+        lootSession = { mapID = mapID, posX = posX, posY = posY,
+                        nodeType = nodeType, nodeName = nodeName, items = {} }
+
+        -- After a short window, process everything collected so far
+        C_Timer.After(0.3, function()
+            if lootSessionID ~= myID then return end  -- a newer session superseded this one
+            local session = lootSession
+            lootSession = nil
+            if session then ProcessLootSession(session) end
+        end)
+    end
+
+    table.insert(lootSession.items, { id = itemID, qty = qty })
+end
+
+-- ============================================================
+-- World Map Button Mixin
+-- ============================================================
+GatherMapWorldMapButtonMixin = {}
+
+function GatherMapWorldMapButtonMixin:OnLoad() end
+
+function GatherMapWorldMapButtonMixin:Refresh()
+    self:Show()
+    if GatherMapCharDB.enabled then
+        self.Icon:SetVertexColor(0.2, 1, 0.2)
+    else
+        self.Icon:SetVertexColor(1, 0.3, 0.3)
+    end
+end
+
+function GatherMapWorldMapButtonMixin:OnMouseDown()
+    self.Icon:SetPoint("TOPLEFT", 8, -8)
+end
+
+function GatherMapWorldMapButtonMixin:OnMouseUp()
+    self.Icon:SetPoint("TOPLEFT", 6, -6)
+end
+
+function GatherMapWorldMapButtonMixin:OnEnter()
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:AddLine("GatherMap")
+    if GatherMapCharDB.enabled then
+        GameTooltip:AddLine("Nodes: |cff00ff00On|r", 1, 1, 1)
+    else
+        GameTooltip:AddLine("Nodes: |cffff4444Off|r", 1, 1, 1)
+    end
+    GameTooltip:AddLine("|cffffd700Left-click|r to toggle", 1, 1, 1)
+    GameTooltip:AddLine("|cffffd700Right-click|r for options", 1, 1, 1)
+    GameTooltip:Show()
+end
+
+function GatherMapWorldMapButtonMixin:OnLeave()
+    GameTooltip:Hide()
+end
+
+function GatherMapWorldMapButtonMixin:OnClick(button)
+    if button == "RightButton" then
+        GatherMap_OptionsPanel:SetShown(not GatherMap_OptionsPanel:IsShown())
+    else
+        GatherMapCharDB.enabled = not GatherMapCharDB.enabled
+        RefreshPins()
+        RefreshMinimapPins()
+        self:Refresh()
+    end
+end
+
+-- ============================================================
+-- Event Handling
+-- ============================================================
+local frame = CreateFrame("Frame")
+frame:RegisterEvent("ADDON_LOADED")
+frame:RegisterEvent("CHAT_MSG_LOOT")
+frame:RegisterEvent("UNIT_SPELLCAST_START")
+frame:SetScript("OnEvent", function(self, event, ...)
+    if event == "ADDON_LOADED" and ... == "GatherMap" then
+        WorldMapFrame:HookScript("OnShow", RefreshPins)
+        hooksecurefunc(WorldMapFrame, "SetMapID", RefreshPins)
+
+        GatherMapCharDB = GatherMapCharDB or {}
+        GatherMapCharDB.enabled         = GatherMapCharDB.enabled         ~= false
+        GatherMapCharDB.showOre         = GatherMapCharDB.showOre         ~= false
+        GatherMapCharDB.showHerb        = GatherMapCharDB.showHerb        ~= false
+        GatherMapCharDB.showLumber      = GatherMapCharDB.showLumber      ~= false
+        GatherMapCharDB.iconSize        = GatherMapCharDB.iconSize        or 17
+        GatherMapCharDB.minimapIconSize = GatherMapCharDB.minimapIconSize or 12
+        GatherMapCharDB.hiddenNodes     = GatherMapCharDB.hiddenNodes     or {}
+        GatherMapDB.minimap = GatherMapDB.minimap or {}
+        GatherMapDB.stats        = GatherMapDB.stats or {}
+        GatherMapDB.nodeStats    = GatherMapDB.nodeStats or {}
+        GatherMapDB.nextNodeID   = GatherMapDB.nextNodeID or 1
+
+        local statsPanel   = CreateStatsPanel()
+        local optionsPanel = CreateOptionsPanel(statsPanel)
+
+        -- World map button via Krowi_WorldMapButtons
+        local KWB = LibStub("Krowi_WorldMapButtons-1.4")
+        local worldMapBtn = KWB:Add("GatherMapWorldMapButtonTemplate", "Button")
+        worldMapBtn:Refresh()
+
+        -- Minimap button via LibDBIcon
+        local ldb  = LibStub("LibDataBroker-1.1")
+        local icon = LibStub("LibDBIcon-1.0")
+
+        local dataobj = ldb:NewDataObject("GatherMap", {
+            type  = "launcher",
+            icon  = "Interface\\Icons\\Trade_Mining",
+            label = "GatherMap",
+            OnClick = function(_, button)
+                if button == "LeftButton" then
+                    GatherMapCharDB.enabled = not GatherMapCharDB.enabled
+                    RefreshPins()
+                    RefreshMinimapPins()
+                    worldMapBtn:Refresh()
+                    local status = GatherMapCharDB.enabled and "|cff00ff00enabled|r" or "|cffff4444disabled|r"
+                    print("|cff00ff00GatherMap|r overlay " .. status)
+                elseif button == "RightButton" then
+                    statsPanel:SetShown(not statsPanel:IsShown())
+                end
+            end,
+            OnTooltipShow = function(tooltip)
+                tooltip:AddLine("GatherMap")
+                tooltip:AddLine("|cffffd700Left-click|r to toggle overlay", 1, 1, 1)
+                tooltip:AddLine("|cffffd700Right-click|r for stats", 1, 1, 1)
+            end,
+        })
+
+        icon:Register("GatherMap", dataobj, GatherMapDB.minimap)
+
+        -- /gathermap debug — toggles loot inspection output
+        SLASH_GATHERMAP1 = "/gathermap"
+        SlashCmdList["GATHERMAP"] = function(msg)
+            local cmd = msg:lower()
+            if cmd == "debug" then
+                GatherMapDB.debug = not GatherMapDB.debug
+                if GatherMapDB.debug then
+                    print("|cff00ff00GatherMap|r debug |cff00ff00ON|r — loot item names and subclasses will be printed when you gather a node.")
+                else
+                    print("|cff00ff00GatherMap|r debug |cffff4444OFF|r")
+                end
+            elseif cmd == "on" then
+                GatherMapCharDB.enabled = true
+                RefreshPins()
+                RefreshMinimapPins()
+                worldMapBtn:Refresh()
+                print("|cff00ff00GatherMap|r overlay |cff00ff00enabled|r")
+            elseif cmd == "off" then
+                GatherMapCharDB.enabled = false
+                RefreshPins()
+                RefreshMinimapPins()
+                worldMapBtn:Refresh()
+                print("|cff00ff00GatherMap|r overlay |cffff4444disabled|r")
+            else
+                print("|cff00ff00GatherMap|r commands:  /gathermap on  |  /gathermap off  |  /gathermap debug")
+            end
+        end
+
+        HBD.RegisterCallback(GatherMap, "PlayerZoneChanged", function() RefreshMinimapPins() end)
+        RefreshMinimapPins()
+
+        print("|cff00ff00GatherMap|r loaded.")
+
+    elseif event == "UNIT_SPELLCAST_START" then
+        OnSpellCastStart(...)
+    elseif event == "CHAT_MSG_LOOT" then
+        OnChatMsgLoot(...)
+    end
+end)
