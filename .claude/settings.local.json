@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/HomeDecor/**)",
+      "Bash(find \"/c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/HomeDecor\" -type f -name \"*.lua\")",
+      "Bash(find \"/c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/HomeDecor/UI\" -type f -name \"*.lua\")"
+    ]
+  }
+}

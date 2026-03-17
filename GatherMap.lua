@@ -253,6 +253,15 @@ local function GetWorldMapPin(size)
             GameTooltip:Hide()
         end)
         icon.tex:SetAlpha(0.9)
+
+        local ag = icon.tex:CreateAnimationGroup()
+        ag:SetLooping("BOUNCE")
+        local alphaAnim = ag:CreateAnimation("Alpha")
+        alphaAnim:SetFromAlpha(0.9)
+        alphaAnim:SetToAlpha(0.2)
+        alphaAnim:SetDuration(0.45)
+        alphaAnim:SetSmoothing("IN_OUT")
+        icon.pulseAnim = ag
     end
     icon:SetSize(size, size)
     return icon
@@ -261,6 +270,10 @@ end
 local function ClearPins()
     HBDPins:RemoveAllWorldMapIcons(GatherMap)
     for _, icon in ipairs(displayedIcons) do
+        if icon.pulseAnim and icon.pulseAnim:IsPlaying() then
+            icon.pulseAnim:Stop()
+            icon.tex:SetAlpha(0.9)
+        end
         icon:Hide()
         icon:SetParent(UIParent)
         table.insert(worldMapPinPool, icon)
@@ -282,10 +295,28 @@ end
 
 local function RefreshPins()
     ClearPins()
-    if not WorldMapFrame:IsShown() then return end
-    if not GatherMapCharDB.enabled then return end
+    local mapShown     = WorldMapFrame:IsShown()
+    local addonEnabled = GatherMapCharDB.enabled
+    local mapID        = mapShown and WorldMapFrame:GetMapID()
+    local mapInfoData  = mapID and C_Map.GetMapInfo(mapID)
+    local isContinent  = mapInfoData and mapInfoData.mapType == Enum.UIMapType.Continent
 
-    local mapID = WorldMapFrame:GetMapID()
+    -- On continent maps the OnUpdate hover handler owns the summary panel.
+    -- On zone maps show it directly; hide it in all other cases.
+    if GatherMap_ZoneSummaryPanel then
+        if mapShown and addonEnabled and GatherMapCharDB.showZoneSummary ~= false and not isContinent then
+            GatherMap_ZoneSummaryPanel:Refresh()
+            if not GatherMap_ZoneSummaryPanel:IsShown() then
+                GatherMap_ZoneSummaryPanel:Show()
+            end
+        else
+            GatherMap_ZoneSummaryPanel:Hide()
+        end
+    end
+
+    if not mapShown or not addonEnabled then return end
+    if not mapID then return end
+
     local nodes = GatherMapDB.nodes[mapID]
     if not nodes then return end
 
@@ -355,20 +386,13 @@ local function CreateHelpButton(titleBar, panel, helpText)
     return btn
 end
 
--- Counts all bag items whose name matches itemName, across every quality tier.
-local function CountBagsByName(itemName)
-    if not itemName then return 0 end
+-- Counts all carried items whose ID is in itemIDSet.
+-- Uses GetItemCount() so it covers all bag types including the Reagent Bag (slot 5).
+local function CountBagsForIDs(itemIDSet)
+    if not itemIDSet or not next(itemIDSet) then return 0 end
     local total = 0
-    for bag = 0, NUM_BAG_SLOTS do
-        for slot = 1, C_Container.GetContainerNumSlots(bag) do
-            local info = C_Container.GetContainerItemInfo(bag, slot)
-            if info and info.itemID then
-                local name = GetItemInfo(info.itemID)
-                if name == itemName then
-                    total = total + (info.stackCount or 1)
-                end
-            end
-        end
+    for id in pairs(itemIDSet) do
+        total = total + (GetItemCount(id) or 0)
     end
     return total
 end
@@ -739,12 +763,7 @@ local function CreateStatsPanel()
                 AddRow(y, 12, node.name, tostring(node.visits), tostring(node.items),
                     "GameFontHighlight", 0.9, 0.9, 0.9)
                 if showBags and node.itemIDs and next(node.itemIDs) then
-                    local refName
-                    for id in pairs(node.itemIDs) do
-                        refName = GetItemInfo(id)
-                        if refName then break end
-                    end
-                    local count = CountBagsByName(refName)
+                    local count = CountBagsForIDs(node.itemIDs)
                     local bagFs = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
                     bagFs:SetPoint("TOPLEFT", COL_BAGS, -y)
                     bagFs:SetWidth(36)
@@ -1095,6 +1114,7 @@ local function CreateOptionsPanel(statsPanel)
         "Minimap Icon Size — sets the size of node icons on the minimap. Icons appear as colored rings, with each node name assigned a distinct color within its type's color family.\n\n" ..
         "Clear All Nodes — permanently removes all saved node locations. You will be prompted to type 'delete' to confirm.\n\n" ..
         "View Stats — opens the statistics window.\n\n" ..
+        "Show Zone Summary — toggles the GatherMap Zone Summary panel, which shows a count of each node type and sub-type recorded in the current zone. The panel can be moved by dragging it. Hovering over a node type or name highlights its pins on the world map.\n\n" ..
         "Show All Ore/Herbs/Lumber — toggles an entire node type on or off.\n\n" ..
         "Node Types To Display — show or hide individual node names.")
     optHelpBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
@@ -1193,6 +1213,12 @@ local function CreateOptionsPanel(statsPanel)
         y = y - 28
         return cb
     end
+
+    AddStaticCheckbox("Show Zone Summary", function()
+        return GatherMapCharDB.showZoneSummary ~= false
+    end, function(val)
+        GatherMapCharDB.showZoneSummary = val
+    end)
 
     AddStaticCheckbox("Show All Ore", function()
         return GatherMapCharDB.showOre ~= false
@@ -1680,6 +1706,286 @@ local function OnChatMsgLoot(msg)
 end
 
 -- ============================================================
+-- Pin Pulse Helpers  (used by the Zone Summary hover)
+-- ============================================================
+local function StopPulse()
+    for _, icon in ipairs(displayedIcons) do
+        if icon.pulseAnim and icon.pulseAnim:IsPlaying() then
+            icon.pulseAnim:Stop()
+            icon.tex:SetAlpha(0.9)
+        end
+    end
+end
+
+-- Pulses all world map pins matching filterType, optionally narrowed to filterName.
+local function StartPulse(filterType, filterName)
+    StopPulse()
+    for _, icon in ipairs(displayedIcons) do
+        local node = icon.nodeRef
+        if node and node.type == filterType then
+            if not filterName or node.name == filterName then
+                icon.pulseAnim:Play()
+            end
+        end
+    end
+end
+
+-- ============================================================
+-- Zone Summary Panel
+-- ============================================================
+local function CreateZoneSummaryPanel()
+    local panel = CreateFrame("Frame", "GatherMap_ZoneSummaryPanel", WorldMapFrame, "BackdropTemplate")
+    panel:SetWidth(200)
+    panel:SetIgnoreParentAlpha(true)
+    panel:SetFrameLevel(500)
+    panel:SetMovable(true)
+    panel:EnableMouse(true)
+    panel:RegisterForDrag("LeftButton")
+    panel:SetBackdrop({
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    panel:SetBackdropBorderColor(0.5, 0.5, 0.6, 1)
+    -- Background at OVERLAY layer so it renders above the map tile drawing pass
+    local panelBg = panel:CreateTexture(nil, "OVERLAY", nil, -8)
+    panelBg:SetAllPoints()
+    panelBg:SetColorTexture(0.05, 0.05, 0.08, 0.95)
+    panel:SetScript("OnDragStart", function() panel:StartMoving() end)
+    panel:SetScript("OnDragStop", function()
+        panel:StopMovingOrSizing()
+        GatherMapCharDB.summaryPanelPos = { x = panel:GetLeft(), y = panel:GetTop() }
+    end)
+    panel:Hide()
+
+    local titleStr = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    titleStr:SetPoint("TOPLEFT", 8, -6)
+    titleStr:SetText("GatherMap Zone Summary")
+    titleStr:SetTextColor(0.7, 0.7, 0.7)
+
+    -- Shown only during continent hover — displays the hovered zone's name
+    local subtitleStr = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    subtitleStr:SetPoint("TOPLEFT", 8, -18)
+    subtitleStr:SetTextColor(1, 0.82, 0)
+    subtitleStr:Hide()
+
+    local TYPE_ORDER  = { "Herb", "Ore", "Lumber" }
+    local TYPE_COLORS = {
+        Herb   = "|cff88ff88",
+        Ore    = "|cffaaaaff",
+        Lumber = "|cffdd9944",
+    }
+
+    local collapsed = { Ore = false, Herb = false, Lumber = false }
+    local rows = {}
+    local Rebuild  -- forward declare
+
+    Rebuild = function(targetMapID)
+        targetMapID = targetMapID or WorldMapFrame:GetMapID()
+
+        for _, r in ipairs(rows) do r:Hide() end
+        wipe(rows)
+
+        -- Show the zone name as a subtitle when hovering a zone on the continent map
+        if targetMapID ~= WorldMapFrame:GetMapID() then
+            local zoneMapInfo = C_Map.GetMapInfo(targetMapID)
+            subtitleStr:SetText(zoneMapInfo and zoneMapInfo.name or "")
+            subtitleStr:Show()
+        else
+            subtitleStr:Hide()
+        end
+
+        local nodes = GatherMapDB.nodes[targetMapID]
+        local y = subtitleStr:IsShown() and -34 or -20
+
+        if not nodes or #nodes == 0 then
+            local lbl = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            lbl:SetPoint("TOPLEFT", 8, y)
+            lbl:SetText("|cff888888No nodes recorded here.|r")
+            table.insert(rows, lbl)
+            panel:SetHeight(-y + 16)
+            return
+        end
+
+        -- Count pins per type and per name
+        local typeCounts = {}
+        local nameCounts = {}
+        for _, node in ipairs(nodes) do
+            if node.type and node.name then
+                local typeEnabled = (node.type == "Ore"    and GatherMapCharDB.showOre    ~= false)
+                                 or (node.type == "Herb"   and GatherMapCharDB.showHerb   ~= false)
+                                 or (node.type == "Lumber" and GatherMapCharDB.showLumber ~= false)
+                local nameEnabled = not (GatherMapCharDB.hiddenNodes and GatherMapCharDB.hiddenNodes[node.name])
+                if typeEnabled and nameEnabled then
+                    typeCounts[node.type] = (typeCounts[node.type] or 0) + 1
+                    nameCounts[node.type] = nameCounts[node.type] or {}
+                    nameCounts[node.type][node.name] = (nameCounts[node.type][node.name] or 0) + 1
+                end
+            end
+        end
+
+        for _, nodeType in ipairs(TYPE_ORDER) do
+            if typeCounts[nodeType] then
+                -- Clickable header row
+                local headerBtn = CreateFrame("Button", nil, panel)
+                headerBtn:SetHeight(20)
+                headerBtn:SetPoint("TOPLEFT",  8, y)
+                headerBtn:SetPoint("TOPRIGHT", -8, y)
+
+                local iconTex = headerBtn:CreateTexture(nil, "ARTWORK")
+                iconTex:SetSize(14, 14)
+                iconTex:SetPoint("LEFT", 0, 0)
+                iconTex:SetTexture(NODE_TEXTURES[nodeType])
+
+                local arrow = collapsed[nodeType] and ">" or "v"
+                local headerLbl = headerBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                headerLbl:SetPoint("LEFT", iconTex, "RIGHT", 4, 0)
+                headerLbl:SetText(TYPE_COLORS[nodeType] .. arrow .. " " .. nodeType .. "|r")
+
+                local countLbl = headerBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                countLbl:SetPoint("RIGHT", 0, 0)
+                countLbl:SetText(tostring(typeCounts[nodeType]))
+                countLbl:SetTextColor(1, 1, 1)
+
+                headerBtn:SetScript("OnClick", function()
+                    collapsed[nodeType] = not collapsed[nodeType]
+                    Rebuild()
+                end)
+                headerBtn:SetScript("OnEnter", function()
+                    StartPulse(nodeType, nil)
+                    headerLbl:SetTextColor(1, 1, 0.6)
+                end)
+                headerBtn:SetScript("OnLeave", function()
+                    StopPulse()
+                    headerLbl:SetTextColor(1, 1, 1)
+                end)
+
+                table.insert(rows, headerBtn)
+                y = y - 20
+
+                if not collapsed[nodeType] then
+                    local names = {}
+                    for name in pairs(nameCounts[nodeType]) do
+                        table.insert(names, name)
+                    end
+                    table.sort(names)
+
+                    for _, name in ipairs(names) do
+                        local rowBtn = CreateFrame("Button", nil, panel)
+                        rowBtn:SetHeight(16)
+                        rowBtn:SetPoint("TOPLEFT",  22, y)
+                        rowBtn:SetPoint("TOPRIGHT", -8, y)
+
+                        local nameLbl = rowBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+                        nameLbl:SetPoint("LEFT", 0, 0)
+                        nameLbl:SetText(name)
+                        nameLbl:SetTextColor(0.85, 0.85, 0.85)
+
+                        local cntLbl = rowBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+                        cntLbl:SetPoint("RIGHT", 0, 0)
+                        cntLbl:SetText(tostring(nameCounts[nodeType][name]))
+                        cntLbl:SetTextColor(1, 1, 1)
+
+                        rowBtn:SetScript("OnEnter", function()
+                            StartPulse(nodeType, name)
+                            nameLbl:SetTextColor(1, 1, 0.6)
+                        end)
+                        rowBtn:SetScript("OnLeave", function()
+                            StopPulse()
+                            nameLbl:SetTextColor(0.85, 0.85, 0.85)
+                        end)
+
+                        table.insert(rows, rowBtn)
+                        y = y - 16
+                    end
+                    y = y - 4  -- small gap after expanded section
+                end
+            end
+        end
+
+        panel:SetHeight(-y + 8)
+    end
+
+    panel.Refresh = function() Rebuild() end
+
+    panel:SetScript("OnShow", function()
+        if GatherMapCharDB.summaryPanelPos then
+            panel:ClearAllPoints()
+            panel:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT",
+                GatherMapCharDB.summaryPanelPos.x,
+                GatherMapCharDB.summaryPanelPos.y)
+        else
+            panel:ClearAllPoints()
+            panel:SetPoint("BOTTOMLEFT", 10, 30)  -- inside WorldMapFrame, bottom-left corner
+        end
+        -- Rebuild is NOT called here; callers must invoke Refresh/Rebuild before Show().
+    end)
+
+    -- Continent map hover: show the summary for whichever zone is under the cursor
+    local hoverThrottle    = 0
+    local lastHoveredZoneID = nil
+
+    WorldMapFrame:HookScript("OnUpdate", function(self, elapsed)
+        hoverThrottle = hoverThrottle + elapsed
+        if hoverThrottle < 0.15 then return end
+        hoverThrottle = 0
+
+        if not GatherMapCharDB.enabled or GatherMapCharDB.showZoneSummary == false then
+            if lastHoveredZoneID then
+                lastHoveredZoneID = nil
+                panel:Hide()
+            end
+            return
+        end
+
+        local mapID = self:GetMapID()
+        if not mapID then return end
+
+        local mapInfoData = C_Map.GetMapInfo(mapID)
+        if not mapInfoData or mapInfoData.mapType ~= Enum.UIMapType.Continent then
+            -- Switched away from a continent — clear hover state
+            if lastHoveredZoneID then
+                lastHoveredZoneID = nil
+            end
+            return
+        end
+
+        -- Guard against map-replacement addons that restructure WorldMapFrame internals
+        if not WorldMapFrame.ScrollContainer
+        or not WorldMapFrame.GetNormalizedCursorPosition then return end
+
+        -- Hide if the cursor is outside the map scroll area
+        if not WorldMapFrame.ScrollContainer:IsMouseOver() then
+            if lastHoveredZoneID then
+                lastHoveredZoneID = nil
+                panel:Hide()
+            end
+            return
+        end
+
+        local normX, normY = WorldMapFrame:GetNormalizedCursorPosition()
+        if not normX then return end
+
+        local zoneInfo = C_Map.GetMapInfoAtPosition(mapID, normX, normY)
+        local zoneID   = zoneInfo and zoneInfo.mapID
+
+        if zoneID == lastHoveredZoneID then return end  -- nothing changed
+        lastHoveredZoneID = zoneID
+
+        if zoneID then
+            Rebuild(zoneID)
+            if not panel:IsShown() then
+                panel:Show()  -- OnShow positions at BOTTOMLEFT inside the map
+            end
+        else
+            panel:Hide()
+        end
+    end)
+
+    return panel
+end
+
+-- ============================================================
 -- World Map Button Mixin
 -- ============================================================
 GatherMapWorldMapButtonMixin = {}
@@ -1750,14 +2056,21 @@ frame:SetScript("OnEvent", function(self, event, ...)
         GatherMapCharDB.showLumber      = GatherMapCharDB.showLumber      ~= false
         GatherMapCharDB.iconSize        = GatherMapCharDB.iconSize        or 17
         GatherMapCharDB.minimapIconSize = GatherMapCharDB.minimapIconSize or 12
-        GatherMapCharDB.hiddenNodes     = GatherMapCharDB.hiddenNodes     or {}
+        GatherMapCharDB.hiddenNodes      = GatherMapCharDB.hiddenNodes      or {}
+        GatherMapCharDB.showZoneSummary  = GatherMapCharDB.showZoneSummary  ~= false
+        GatherMapCharDB.summaryPanelPos  = GatherMapCharDB.summaryPanelPos  or nil
         GatherMapDB.minimap = GatherMapDB.minimap or {}
         GatherMapDB.stats        = GatherMapDB.stats or {}
         GatherMapDB.nodeStats    = GatherMapDB.nodeStats or {}
         GatherMapDB.nextNodeID   = GatherMapDB.nextNodeID or 1
 
-        local statsPanel   = CreateStatsPanel()
-        local optionsPanel = CreateOptionsPanel(statsPanel)
+        local statsPanel      = CreateStatsPanel()
+        local optionsPanel    = CreateOptionsPanel(statsPanel)
+        CreateZoneSummaryPanel()
+
+        WorldMapFrame:HookScript("OnHide", function()
+            if GatherMap_ZoneSummaryPanel then GatherMap_ZoneSummaryPanel:Hide() end
+        end)
 
         -- World map button via Krowi_WorldMapButtons
         local KWB = LibStub("Krowi_WorldMapButtons-1.4")
