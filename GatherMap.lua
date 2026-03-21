@@ -102,6 +102,7 @@ end
 
 local function ShowNodeTooltip(self, node)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:ClearLines()
     GameTooltip:AddLine(node.name, 1, 1, 1)
     local pinStats = node.id and GatherMapDB.nodeStats and GatherMapDB.nodeStats[node.id]
     if pinStats and next(pinStats) then
@@ -156,8 +157,10 @@ local function GetMinimapIcon(size)
             if not node then return end
             ShowNodeTooltip(self, node)
         end)
-        icon:SetScript("OnLeave", function()
-            GameTooltip:Hide()
+        icon:SetScript("OnLeave", function(self)
+            if GameTooltip:GetOwner() == self then
+                GameTooltip:Hide()
+            end
         end)
     end
     icon:SetSize(size, size)
@@ -249,8 +252,10 @@ local function GetWorldMapPin(size)
             if not node then return end
             ShowNodeTooltip(self, node)
         end)
-        icon:SetScript("OnLeave", function()
-            GameTooltip:Hide()
+        icon:SetScript("OnLeave", function(self)
+            if GameTooltip:GetOwner() == self then
+                GameTooltip:Hide()
+            end
         end)
         icon.tex:SetAlpha(0.9)
 
