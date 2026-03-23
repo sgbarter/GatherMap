@@ -5,10 +5,18 @@
 GatherMapDB = GatherMapDB or { nodes = {} }
 local GatherMap = {}  -- used as the HereBeDragons-Pins ref handle
 
+local NODE_BORDER_COLORS = {
+    Ore    = { 0.75, 0.78, 0.82, 1 },  -- silver
+    Herb   = { 0.20, 0.85, 0.20, 1 },  -- green
+    Lumber = { 1.00, 0.82, 0.00, 1 },  -- gold
+    Fish   = { 0.20, 0.50, 1.00, 1 },  -- blue
+}
+
 local NODE_TEXTURES = {
     Ore    = "Interface\\Icons\\Trade_Mining",
     Herb   = "Interface\\Icons\\Trade_Herbalism",
     Lumber = "Interface\\Icons\\Trade_Logging",
+    Fish   = "Interface\\Icons\\Trade_Fishing",
 }
 
 local ORE_SUBCLASSES    = { "metal", "ore", "stone" }
@@ -24,6 +32,11 @@ local ORE_NAMES    = { "nugget", "fragment", "chunk", "slag" }
 -- Lumber nodes follow a similar pattern. Herb nodes are just named after the plant.
 local ORE_NODE_KEYWORDS    = { "vein", "deposit", "seam", "lode" }
 local LUMBER_NODE_KEYWORDS = { "timber", "lumber", "log", "sapling" }
+local FISH_NODE_KEYWORDS   = { "school", "swarm", "wreckage", "hole" }
+
+local FISH_SUBCLASSES = { "fish", "fishing" }
+-- Item name keywords for fish that have generic subclasses ("Food & Drink", etc.)
+local FISH_NAMES = { "fish", "snapper", "salmon", "trout", "bass", "carp", "cod", "eel", "grouper" }
 
 -- Items that appear as secondary drops across many nodes and should never
 -- be used to identify or name a node.
@@ -52,6 +65,7 @@ local TYPE_HUE_RANGES = {
     Ore    = { 200, 280 },  -- blues / purples
     Herb   = {  60, 150 },  -- greens / yellows
     Lumber = {  10,  50 },  -- oranges
+    Fish   = { 170, 195 },  -- cyans / teals
 }
 
 local function HSVtoRGB(h, s, v)
@@ -102,6 +116,7 @@ end
 
 local function ShowNodeTooltip(self, node)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:ClearLines()
     GameTooltip:AddLine(node.name, 1, 1, 1)
     local pinStats = node.id and GatherMapDB.nodeStats and GatherMapDB.nodeStats[node.id]
     if pinStats and next(pinStats) then
@@ -156,8 +171,10 @@ local function GetMinimapIcon(size)
             if not node then return end
             ShowNodeTooltip(self, node)
         end)
-        icon:SetScript("OnLeave", function()
-            GameTooltip:Hide()
+        icon:SetScript("OnLeave", function(self)
+            if GameTooltip:GetOwner() == self then
+                GameTooltip:Hide()
+            end
         end)
     end
     icon:SetSize(size, size)
@@ -208,6 +225,7 @@ local RefreshMinimapPins = function()
         local typeEnabled = (node.type == "Ore"    and GatherMapCharDB.showOre    ~= false)
                          or (node.type == "Herb"   and GatherMapCharDB.showHerb   ~= false)
                          or (node.type == "Lumber" and GatherMapCharDB.showLumber ~= false)
+                         or (node.type == "Fish"   and GatherMapCharDB.showFish   ~= false)
         local nameEnabled = not (GatherMapCharDB.hiddenNodes and GatherMapCharDB.hiddenNodes[node.name])
         if typeEnabled and nameEnabled then
             local icon = GetMinimapIcon(size)
@@ -236,9 +254,8 @@ local function GetWorldMapPin(size)
         icon = CreateFrame("Frame", nil, UIParent)
         icon:EnableMouse(true)
 
-        local border = icon:CreateTexture(nil, "BACKGROUND")
-        border:SetColorTexture(1, 0.82, 0, 1)
-        border:SetAllPoints()
+        icon.border = icon:CreateTexture(nil, "BACKGROUND")
+        icon.border:SetAllPoints()
 
         icon.tex = icon:CreateTexture(nil, "ARTWORK")
         icon.tex:SetPoint("TOPLEFT",     icon, "TOPLEFT",     2, -2)
@@ -249,8 +266,10 @@ local function GetWorldMapPin(size)
             if not node then return end
             ShowNodeTooltip(self, node)
         end)
-        icon:SetScript("OnLeave", function()
-            GameTooltip:Hide()
+        icon:SetScript("OnLeave", function(self)
+            if GameTooltip:GetOwner() == self then
+                GameTooltip:Hide()
+            end
         end)
         icon.tex:SetAlpha(0.9)
 
@@ -288,6 +307,8 @@ local function CreatePin(node, mapID)
     -- map position using MapCanvasDataProviderMixin, which keeps the icon
     -- at a fixed screen size regardless of zoom level.
     icon.tex:SetTexture(node.icon or NODE_TEXTURES[node.type])
+    local bc = NODE_BORDER_COLORS[node.type] or NODE_BORDER_COLORS.Lumber
+    icon.border:SetColorTexture(bc[1], bc[2], bc[3], bc[4])
     icon.nodeRef = node
     HBDPins:AddWorldMapIconMap(GatherMap, icon, mapID, node.x, node.y, HBD_PINS_WORLDMAP_SHOW_PARENT)
     table.insert(displayedIcons, icon)
@@ -324,6 +345,7 @@ local function RefreshPins()
         local typeEnabled = (node.type == "Ore"    and GatherMapCharDB.showOre    ~= false)
                          or (node.type == "Herb"   and GatherMapCharDB.showHerb   ~= false)
                          or (node.type == "Lumber" and GatherMapCharDB.showLumber ~= false)
+                         or (node.type == "Fish"   and GatherMapCharDB.showFish   ~= false)
         local nameEnabled = not (GatherMapCharDB.hiddenNodes and GatherMapCharDB.hiddenNodes[node.name])
         if typeEnabled and nameEnabled then
             CreatePin(node, mapID)
@@ -1084,11 +1106,13 @@ local function CreateOptionsPanel(statsPanel)
     panel:SetMovable(true)
     panel:EnableMouse(true)
     panel:SetBackdrop({
-        bgFile   = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        bgFile   = "Interface\\Buttons\\WHITE8x8",
         edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
         tile = true, tileSize = 32, edgeSize = 32,
         insets = { left = 11, right = 12, top = 12, bottom = 11 },
     })
+    panel:SetBackdropColor(0.08, 0.08, 0.08, 1)
+    panel:SetScript("OnShow", function(self) self:RaiseFrameLevel() end)
     panel:Hide()
 
     -- Title bar — drag handle and home for title text + close button
@@ -1238,6 +1262,12 @@ local function CreateOptionsPanel(statsPanel)
         GatherMapCharDB.showLumber = val
     end)
 
+    AddStaticCheckbox("Show All Fish", function()
+        return GatherMapCharDB.showFish ~= false
+    end, function(val)
+        GatherMapCharDB.showFish = val
+    end)
+
     -- Separator
     local sep = panel:CreateTexture(nil, "ARTWORK")
     sep:SetColorTexture(0.4, 0.4, 0.4, 0.6)
@@ -1267,12 +1297,13 @@ local function CreateOptionsPanel(statsPanel)
     panel:SetHeight(-(y) + SCROLL_H + 20)
 
     -- Collapse state — starts expanded
-    local collapsed = { Ore = false, Herb = false, Lumber = false }
+    local collapsed = { Ore = false, Herb = false, Lumber = false, Fish = false }
 
     local groups = {
         { type = "Ore",    color = "|cffaaaaff" },
         { type = "Herb",   color = "|cff88ff88" },
         { type = "Lumber", color = "|cffdd9944" },
+        { type = "Fish",   color = "|cff44dddd" },
     }
 
     local dynamicFrames = {}
@@ -1285,7 +1316,7 @@ local function CreateOptionsPanel(statsPanel)
         GatherMapCharDB.hiddenNodes = GatherMapCharDB.hiddenNodes or {}
 
         -- Collect unique node names per group
-        local names = { Ore = {}, Herb = {}, Lumber = {} }
+        local names = { Ore = {}, Herb = {}, Lumber = {}, Fish = {} }
         local seen = {}
         for _, zoneNodes in pairs(GatherMapDB.nodes) do
             for _, node in ipairs(zoneNodes) do
@@ -1383,6 +1414,9 @@ local function GetNodeTypeFromNodeName(nodeName)
     for _, kw in ipairs(LUMBER_NODE_KEYWORDS) do
         if lower:find(kw) then return "Lumber" end
     end
+    for _, kw in ipairs(FISH_NODE_KEYWORDS) do
+        if lower:find(kw) then return "Fish" end
+    end
     return "Herb"
 end
 
@@ -1399,6 +1433,9 @@ local function GetNodeTypeFromItem(itemName, subclass)
         end
         for _, keyword in ipairs(LUMBER_SUBCLASSES) do
             if lowerSub:find(keyword) then return "Lumber" end
+        end
+        for _, keyword in ipairs(FISH_SUBCLASSES) do
+            if lowerSub:find(keyword) then return "Fish" end
         end
     end
     -- Subclass too generic or "Junk" — fall back to item name
@@ -1418,11 +1455,22 @@ local function GetNodeTypeFromItem(itemName, subclass)
                 if lowerName:find(keyword) then return "Ore" end
             end
         end
+        -- Fish name check runs for any unrecognized subclass (covers "Food & Drink", etc.)
+        for _, keyword in ipairs(FISH_NAMES) do
+            if lowerName:find(keyword) then return "Fish" end
+        end
     end
     return nil
 end
 
-local DEDUP_THRESHOLD = 0.002  -- ~0.2% of map width; nodes respawn at exact positions
+-- Dedup radius in world yards, per node type. Matches GatherMate2 defaults.
+-- Lumber uses a wider radius because trees are large objects.
+local DEDUP_YARDS = {
+    Ore    = 15,
+    Herb   = 15,
+    Fish   = 15,
+    Lumber = 20,
+}
 
 -- Increments visit/item counts for a zone entry, migrating old numeric format if needed.
 local function BumpZone(zones, zoneName, count)
@@ -1443,13 +1491,26 @@ local function SaveNode(mapID, x, y, nodeType, nodeName, nodeIcon, itemCount, it
 
     GatherMapDB.nodes[mapID] = GatherMapDB.nodes[mapID] or {}
 
+    -- Convert dedup radius from yards to map-fraction units using zone physical size.
+    local zoneW, zoneH = HBD:GetZoneSize(mapID)
+    local radius = DEDUP_YARDS[nodeType] or 15
+    local threshSq
+    if zoneW and zoneW > 0 and zoneH and zoneH > 0 then
+        local fx = radius / zoneW
+        local fy = radius / zoneH
+        threshSq = fx * fx + fy * fy  -- ellipse threshold matching GatherMate2 style
+    else
+        -- Fallback if zone size is unknown: use a small fixed fraction
+        threshSq = 0.002 * 0.002 * 2
+    end
+
     -- Dedup pass 1: exact name match within threshold
     local existingNode = nil
     for _, node in ipairs(GatherMapDB.nodes[mapID]) do
         if node.name == name then
             local dx = node.x - x
             local dy = node.y - y
-            if (dx * dx + dy * dy) < (DEDUP_THRESHOLD * DEDUP_THRESHOLD) then
+            if (dx * dx + dy * dy) < threshSq then
                 existingNode = node
                 break
             end
@@ -1464,7 +1525,7 @@ local function SaveNode(mapID, x, y, nodeType, nodeName, nodeIcon, itemCount, it
             if node.type == nodeType then
                 local dx = node.x - x
                 local dy = node.y - y
-                if (dx * dx + dy * dy) < (DEDUP_THRESHOLD * DEDUP_THRESHOLD) then
+                if (dx * dx + dy * dy) < threshSq then
                     existingNode = node
                     -- Upgrade from generic name to specific if we now have one
                     if name ~= genericName and existingNode.name == genericName then
@@ -1548,24 +1609,256 @@ end
 -- Persists through monster fights so monster-node loot is recorded at the right spot.
 local pendingGather = nil
 
-local function OnSpellCastStart(unit)
-    if unit ~= "player" then return end
-    if not (UnitExists("target") and UnitMaxHealth and UnitMaxHealth("target") == 0) then return end
+-- Last known position of a fish pool, captured via mouseover before the cast.
+-- Cleared once consumed by OnSpellCastStart.
+local pendingPoolPos = nil
+
+-- Pool name captured at UNIT_SPELLCAST_SENT time (tooltip is still showing the pool
+-- the player just clicked). Consumed by OnSpellCastStart. GatherMate2 technique.
+local pendingPoolName = nil
+
+-- Returns the player's current map position using UnitPosition + HBD, matching the
+-- same underlying API that GatherMate2 uses for all node types.
+local function GetPlayerMapPos(mapID)
+    local py, px, _, instanceID = UnitPosition("player")
+    if not px then return nil end
+    return HBD:GetZoneCoordinatesFromWorldInstance(px, py, instanceID, mapID)
+end
+
+-- Returns the estimated map position of a floating node (fishing pool, bobber) by
+-- projecting 15 yards forward from the player's current position in the direction they
+-- are facing. This matches the technique used by GatherMate2 for floating nodes.
+local function GetFloatingNodeMapPos(mapID)
+    local py, px, _, instanceID = UnitPosition("player")
+    if not px then return nil end
+    local zoneW, zoneH = HBD:GetZoneSize(mapID)
+    if not zoneW or zoneW == 0 then return nil end
+    local facing = GetPlayerFacing()
+    if not facing then return nil end
+    -- GatherMate2 adds pi because it works in map coords (y increases southward).
+    -- Here we work in world coords (y increases northward), so facing already
+    -- points forward — no adjustment needed.
+    local rad = facing
+    local wx = px + math.sin(rad) * 15
+    local wy = py + math.cos(rad) * 15
+    return HBD:GetZoneCoordinatesFromWorldInstance(wx, wy, instanceID, mapID)
+end
+
+local function OnUpdateMouseover()
+    -- Fishing pools and bobbers are game objects, not units; UnitPosition("mouseover")
+    -- returns nil for them. Identify by name keywords and project from player position.
+    local name = UnitName("mouseover")
+    if GatherMapDB.debug then
+        print(string.format("|cff00ff00GatherMap debug|r mouseover: name=%s creatureType=%s",
+            tostring(name), tostring(UnitCreatureType("mouseover"))))
+    end
+    if not name then return end
+    local lower = name:lower()
 
     local mapID = C_Map.GetBestMapForUnit("player")
     if not mapID then return end
-    local pos = C_Map.GetPlayerMapPosition(mapID, "player")
-    if not pos then return end
 
-    -- Read the node's display name directly from the targeted game object.
-    -- This is locale-independent and works across all expansions.
-    local nodeName = UnitName("target")
-    local nodeType = GetNodeTypeFromNodeName(nodeName)
+    -- Case 1: hovering over a fishing pool before casting — save for OnSpellCastStart.
+    -- UnitCreatureType returns a string (Beast, Humanoid, etc.) for any NPC/monster
+    -- and nil for game objects like fishing pools, making it a reliable filter.
+    if not lower:find("bobber", 1, true) and not UnitCreatureType("mouseover") then
+        local mapX, mapY = GetFloatingNodeMapPos(mapID)
+        if mapX then
+            -- Read the pool name from the GameTooltip at hover time (GatherMate2 technique).
+            -- UnitName("mouseover") can return nil for game objects, but the tooltip is
+            -- always showing the pool name while the player hovers it.
+            local tooltipName = name
+            local tooltipLine = _G["GameTooltipTextLeft1"]
+            if tooltipLine then
+                local tooltipText = tooltipLine:GetText()
+                if tooltipText and tooltipText ~= "" then
+                    tooltipName = tooltipText
+                end
+            end
+            pendingPoolPos = { mapID = mapID, x = mapX, y = mapY, name = tooltipName, time = GetTime() }
+            if GatherMapDB.debug then
+                print(string.format("|cff00ff00GatherMap debug|r pool candidate: %s @ %.4f, %.4f", tooltipName, mapX, mapY))
+            end
+        end
+    end
+
+    -- Case 2: hovering over the bobber before right-clicking to loot — update the
+    -- pending gather position. The bobber is a unit (summoned NPC), so try
+    -- UnitPosition("mouseover") first for accuracy; fall back to projection.
+    if lower:find("bobber", 1, true) and pendingGather and pendingGather.nodeType == "Fish" then
+        local by, bx, _, bInstanceID = UnitPosition("mouseover")
+        local mapX, mapY
+        if bx and by and bInstanceID then
+            mapX, mapY = HBD:GetZoneCoordinatesFromWorldInstance(bx, by, bInstanceID, mapID)
+            if GatherMapDB.debug then
+                print(string.format("|cff00ff00GatherMap debug|r bobber position (unit): %.4f, %.4f", mapX, mapY))
+            end
+        else
+            mapX, mapY = GetFloatingNodeMapPos(mapID)
+            if GatherMapDB.debug then
+                if mapX then
+                    print(string.format("|cff00ff00GatherMap debug|r bobber position (projected): %.4f, %.4f", mapX, mapY))
+                else
+                    print("|cff00ff00GatherMap debug|r bobber mouseover: position failed, keeping existing")
+                end
+            end
+        end
+        if mapX then
+            pendingGather.x = mapX
+            pendingGather.y = mapY
+        end
+    end
+end
+
+-- Fires when the cursor changes icon (e.g. to an interact/gear icon over a game object).
+-- UPDATE_MOUSEOVER_UNIT does not fire for game objects in Midnight, but CURSOR_CHANGED
+-- does. We read the tooltip here to capture the pool name and position.
+local function OnCursorChanged()
+    local tooltipLine = _G["GameTooltipTextLeft1"]
+    local tooltipText = tooltipLine and tooltipLine:GetText()
+    if not tooltipText or tooltipText == "" then return end
+
+    local mapID = C_Map.GetBestMapForUnit("player")
+    if not mapID then return end
+
+    local mapX, mapY = GetFloatingNodeMapPos(mapID)
+    if not mapX then return end
+
+    pendingPoolPos = { mapID = mapID, x = mapX, y = mapY, name = tooltipText, time = GetTime() }
+    if GatherMapDB.debug then
+        print(string.format("|cff00ff00GatherMap debug|r cursor changed: candidate = %s @ %.4f, %.4f", tooltipText, mapX, mapY))
+    end
+end
+
+-- Fires the instant the player sends a cast (before the channel begins).
+-- At this moment the tooltip is still showing the pool the player just clicked,
+-- so we read the name here. UNIT_SPELLCAST_CHANNEL_START fires later, by which
+-- point the player may have moved the mouse away. (GatherMate2 technique.)
+local function OnSpellCastSent(unit, spellName, _, target)
+    if unit ~= "player" then return end
+    if not spellName or not spellName:lower():find("fishing") then return end
+    -- target arg carries the node name in newer WoW builds (try it first)
+    if target and target ~= "" then
+        pendingPoolName = target
+        if GatherMapDB.debug then
+            print("|cff00ff00GatherMap debug|r SpellCastSent: pool name from target = " .. target)
+        end
+        return
+    end
+    -- Fall back to tooltip first line (GatherMate2's primary method).
+    -- Reject if the tooltip is just showing the spell name itself (action bar hover).
+    local tooltipLine = _G["GameTooltipTextLeft1"]
+    local tooltipText = tooltipLine and tooltipLine:GetText()
+    if tooltipText and tooltipText ~= "" and tooltipText:lower() ~= spellName:lower() then
+        pendingPoolName = tooltipText
+        if GatherMapDB.debug then
+            print("|cff00ff00GatherMap debug|r SpellCastSent: pool name from tooltip = " .. tooltipText)
+        end
+    elseif GatherMapDB.debug then
+        print("|cff00ff00GatherMap debug|r SpellCastSent: tooltip text = " .. tostring(tooltipText) .. " (rejected)")
+    end
+end
+
+local function OnSpellCastStart(unit, _, spellID)
+    if unit ~= "player" then return end
+
+    local mapID = C_Map.GetBestMapForUnit("player")
+    if not mapID then return end
+    local posX, posY = GetPlayerMapPos(mapID)
+    if not posX then return end
+
+    local nodeName, nodeType
+
+    -- Primary: player is casting at a 0-HP game object (ore, herb, lumber, or fish school).
+    if UnitExists("target") and UnitMaxHealth and UnitMaxHealth("target") == 0 then
+        nodeName = UnitName("target")
+        nodeType = GetNodeTypeFromNodeName(nodeName)
+    end
+
+    -- Fishing fallback: detect via spell name when the pool isn't explicitly targeted,
+    -- or when the pool's name doesn't match any fish keywords (falls through to "Herb").
+    local spellName = spellID and (
+        (C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(spellID)) or
+        (GetSpellInfo and GetSpellInfo(spellID))
+    )
+    if not nodeType or nodeType == "Herb" then
+        if spellName and spellName:lower():find("fishing") then
+            -- Priority 1: name captured at UNIT_SPELLCAST_SENT time (most reliable —
+            -- tooltip still shows the pool the player just clicked).
+            if pendingPoolName then
+                nodeName = pendingPoolName
+                nodeType = "Fish"
+                pendingPoolName = nil
+            end
+            -- Priority 2: tooltip is still visible at channel-start time.
+            -- Reject if it's just showing the spell name (action bar hover).
+            if not nodeType and GameTooltip:IsVisible() then
+                local tooltipLine = _G["GameTooltipTextLeft1"]
+                local tooltipText = tooltipLine and tooltipLine:GetText()
+                if tooltipText and tooltipText ~= "" and tooltipText:lower() ~= (spellName or ""):lower() then
+                    nodeName = tooltipText
+                    nodeType = "Fish"
+                end
+            end
+            -- Priority 3: a pool was hovered recently (within 60 s) before the cast.
+            if not nodeType and pendingPoolPos and (GetTime() - pendingPoolPos.time) < 60 then
+                nodeType = "Fish"
+                nodeName = nodeName or pendingPoolPos.name
+            end
+            -- No pool evidence — fishing in open water, nothing to record.
+            if not nodeType then
+                pendingPoolName = nil
+                if GatherMapDB.debug then
+                    print("|cff00ff00GatherMap debug|r fishing cast with no pool detected, skipping")
+                end
+                return
+            end
+        elseif not nodeType then
+            return  -- non-gathering spell with no recognized target
+        end
+    end
+
+    if GatherMapDB.debug then
+        local targetName = UnitExists("target") and UnitName("target") or "(no target)"
+        local targetHP   = UnitExists("target") and UnitMaxHealth and UnitMaxHealth("target") or "N/A"
+        print(string.format("|cff00ff00GatherMap debug|r SpellCastStart: spell=%s(%s) target=%s hp=%s → type=%s name=%s",
+            tostring(spellName), tostring(spellID), targetName, tostring(targetHP),
+            tostring(nodeType), tostring(nodeName)))
+    end
+
+    -- Resolve node position. For ore/herb/lumber the player stands on the node so
+    -- player position is used directly. For fishing pools, prefer (in order):
+    --   1. Pool position captured from hovering before cast (most accurate)
+    --   2. 15-yard forward projection from player + facing (GatherMate2 method)
+    --   3. Player position fallback
+    local useX, useY = posX, posY
+    local useMapID = mapID
+    if nodeType == "Fish" then
+        if pendingPoolPos then
+            useMapID = pendingPoolPos.mapID
+            useX, useY = pendingPoolPos.x, pendingPoolPos.y
+            if not nodeName then nodeName = pendingPoolPos.name end
+            pendingPoolPos = nil
+            if GatherMapDB.debug then
+                print(string.format("|cff00ff00GatherMap debug|r fish pos: pool mouseover @ %.4f, %.4f", useX, useY))
+            end
+        else
+            local projX, projY = GetFloatingNodeMapPos(mapID)
+            if projX then
+                useX, useY = projX, projY
+                if GatherMapDB.debug then
+                    print(string.format("|cff00ff00GatherMap debug|r fish pos: projected @ %.4f, %.4f", useX, useY))
+                end
+            elseif GatherMapDB.debug then
+                print("|cff00ff00GatherMap debug|r fish pos: projection failed, using player pos")
+            end
+        end
+    end
 
     pendingGather = {
-        mapID    = mapID,
-        x        = pos.x,
-        y        = pos.y,
+        mapID    = useMapID,
+        x        = useX,
+        y        = useY,
         time     = GetTime(),
         nodeType = nodeType,
         nodeName = nodeName,
@@ -1662,6 +1955,10 @@ local function ProcessLootSession(session)
 end
 
 local function OnChatMsgLoot(msg)
+    if GatherMapDB.debug then
+        print("|cff00ff00GatherMap debug|r CHAT_MSG_LOOT: " .. msg:gsub("|c%x+", ""):gsub("|r", ""):gsub("|H[^|]+|h([^|]+)|h", "[%1]"):sub(1, 120))
+    end
+
     -- All item loot messages contain |Hitem:ID:...|h — extract the numeric item ID
     local itemID = tonumber(msg:match("|Hitem:(%d+)"))
     if not itemID then return end
@@ -1769,14 +2066,15 @@ local function CreateZoneSummaryPanel()
     subtitleStr:SetTextColor(1, 0.82, 0)
     subtitleStr:Hide()
 
-    local TYPE_ORDER  = { "Herb", "Ore", "Lumber" }
+    local TYPE_ORDER  = { "Herb", "Ore", "Lumber", "Fish" }
     local TYPE_COLORS = {
         Herb   = "|cff88ff88",
         Ore    = "|cffaaaaff",
         Lumber = "|cffdd9944",
+        Fish   = "|cff44dddd",
     }
 
-    local collapsed = { Ore = false, Herb = false, Lumber = false }
+    local collapsed = { Ore = false, Herb = false, Lumber = false, Fish = false }
     local rows = {}
     local Rebuild  -- forward declare
 
@@ -2043,7 +2341,11 @@ end
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("CHAT_MSG_LOOT")
+frame:RegisterEvent("CURSOR_CHANGED")
+frame:RegisterEvent("UNIT_SPELLCAST_SENT")
 frame:RegisterEvent("UNIT_SPELLCAST_START")
+frame:RegisterEvent("UNIT_SPELLCAST_CHANNEL_START")
+frame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
 frame:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" and ... == "GatherMap" then
         WorldMapFrame:HookScript("OnShow", RefreshPins)
@@ -2054,6 +2356,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
         GatherMapCharDB.showOre         = GatherMapCharDB.showOre         ~= false
         GatherMapCharDB.showHerb        = GatherMapCharDB.showHerb        ~= false
         GatherMapCharDB.showLumber      = GatherMapCharDB.showLumber      ~= false
+        GatherMapCharDB.showFish        = GatherMapCharDB.showFish        ~= false
         GatherMapCharDB.iconSize        = GatherMapCharDB.iconSize        or 17
         GatherMapCharDB.minimapIconSize = GatherMapCharDB.minimapIconSize or 12
         GatherMapCharDB.hiddenNodes      = GatherMapCharDB.hiddenNodes      or {}
@@ -2139,8 +2442,14 @@ frame:SetScript("OnEvent", function(self, event, ...)
 
         print("|cff00ff00GatherMap|r loaded.")
 
-    elseif event == "UNIT_SPELLCAST_START" then
+    elseif event == "CURSOR_CHANGED" then
+        OnCursorChanged()
+    elseif event == "UNIT_SPELLCAST_SENT" then
+        OnSpellCastSent(...)
+    elseif event == "UNIT_SPELLCAST_START" or event == "UNIT_SPELLCAST_CHANNEL_START" then
         OnSpellCastStart(...)
+    elseif event == "UPDATE_MOUSEOVER_UNIT" then
+        OnUpdateMouseover()
     elseif event == "CHAT_MSG_LOOT" then
         OnChatMsgLoot(...)
     end

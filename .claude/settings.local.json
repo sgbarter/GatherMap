@@ -3,7 +3,25 @@
     "allow": [
       "Read(//c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/HomeDecor/**)",
       "Bash(find \"/c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/HomeDecor\" -type f -name \"*.lua\")",
-      "Bash(find \"/c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/HomeDecor/UI\" -type f -name \"*.lua\")"
+      "Bash(find \"/c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/HomeDecor/UI\" -type f -name \"*.lua\")",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:api.github.com)",
+      "Bash(curl -s \"https://raw.githubusercontent.com/Coffiner666/FishingBuddy/master/FishingBuddy.lua\")",
+      "Bash(curl -s \"https://raw.githubusercontent.com/Coffiner666/FishingBuddy/master/FishingInit.lua\")",
+      "Bash(curl -s \"https://raw.githubusercontent.com/Coffiner666/FishingBuddy/master/FishingBuddyFrame.lua\")",
+      "Bash(curl -s \"https://raw.githubusercontent.com/Coffiner666/FishingBuddy/master/FishingDatabase.lua\")",
+      "Bash(curl -s \"https://raw.githubusercontent.com/Coffiner666/FishingBuddy/master/FishingBuddy.toc\")",
+      "Bash(curl -s \"https://raw.githubusercontent.com/Coffiner666/FishingBuddy/master/FishingLocations.lua\")",
+      "WebFetch(domain:github.com)",
+      "Bash(gh api:*)",
+      "WebSearch",
+      "Read(//c/Users/sgbar/**)",
+      "Bash(find \"/c\" -maxdepth 6 -name \"GatherMate2\" -type d)",
+      "Bash(find \"/d\" -maxdepth 6 -name \"GatherMate2\" -type d)",
+      "Bash(find \"/e\" -maxdepth 6 -name \"GatherMate2\" -type d)",
+      "Read(//c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/GatherMate2//**)",
+      "Read(//c/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/GatherMate2/**)",
+      "Bash(ls \"C:/Program Files \\(x86\\)/World of Warcraft/_retail_/Interface/AddOns/GatherMate2/\")"
     ]
   }
 }
